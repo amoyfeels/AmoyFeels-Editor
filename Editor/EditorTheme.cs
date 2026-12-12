@@ -76,10 +76,14 @@ internal static class EditorTheme
         style.WindowBorderSize = 1f;
         style.FrameBorderSize = 1f;
         style.TabBarBorderSize = 1f;
-        style.WindowPadding = new BFloat2(10f, 8f);
-        style.FramePadding = new BFloat2(8f, 4f);
-        style.ItemSpacing = new BFloat2(8f, 6f);
-        style.IndentSpacing = 16f;
+        // density pass: the reference (docked-grid) editors feel calm because chrome is
+        // tight — small font, small paddings, thin scrollbar, no wasted rows
+        style.WindowPadding = new BFloat2(7f, 6f);
+        style.FramePadding = new BFloat2(5f, 3f);
+        style.ItemSpacing = new BFloat2(6f, 4f);
+        style.ItemInnerSpacing = new BFloat2(4f, 3f);
+        style.IndentSpacing = 12f;
+        style.ScrollbarSize = 11f;
 
         (BFloat4 bg, BFloat4 child, BFloat4 frame, BFloat4 border, BFloat4 acc, BFloat4 accDim) palette = settings.Theme switch
         {

@@ -12,7 +12,7 @@ using var overlay = new DebugOverlay(renderer, window, enableDocking: true);
 renderer.Overlay = overlay;
 
 var settings = EditorSettings.Load();
-EditorTheme.LoadSystemFont(15.5f);
+EditorTheme.LoadSystemFont(13.5f);
 EditorTheme.Apply(settings);
 
 var layoutPath = Path.Combine(
