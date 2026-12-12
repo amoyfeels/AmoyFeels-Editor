@@ -182,6 +182,8 @@ internal sealed class GameHostSession : IDisposable
         }
     }
 
+    private (string Dll, string OutDir)? _pendingRemount;
+
     public void StopPlay(int2 viewportSize)
     {
         if (_game is null && Mode != SessionMode.Error)
@@ -192,8 +194,12 @@ internal sealed class GameHostSession : IDisposable
             var dll = ResolveGameDll(_csprojPath, _outputDir);
             if (dll is not null && File.Exists(dll))
             {
-                UnloadCurrentGame();
-                MountGameFromDll(dll, _outputDir, viewportSize, enterPlay: false);
+                // DEFER the unload+remount to UpdateBeforeFrame: StopPlay is clicked inside
+                // DrawInsideFrame (BeginFrame/EndFrame), and both Unload's Dispose and the
+                // remount's Initialize() create/destroy textures — illegal inside the frame
+                // (CreateTexture2D must be called outside BeginFrame/EndFrame).
+                _pendingRemount = (dll, _outputDir);
+                Mode = SessionMode.None;
                 return;
             }
         }
@@ -243,6 +249,15 @@ internal sealed class GameHostSession : IDisposable
     /// </summary>
     public void UpdateBeforeFrame(float realDelta, int2 viewportSize, bool viewportFocused, float2? remappedMouse)
     {
+        // deferred StopPlay remount — runs OUTSIDE BeginFrame/EndFrame (the whole point)
+        if (_pendingRemount is { } remount)
+        {
+            _pendingRemount = null;
+            UnloadCurrentGame();
+            MountGameFromDll(remount.Dll, remount.OutDir, viewportSize, enterPlay: false);
+            return;
+        }
+
         // 1. Debounced automatic Hot Reload (~300ms after last .cs save)
         if (_pendingAutoReload && AutoHotReload && !IsBuilding)
         {

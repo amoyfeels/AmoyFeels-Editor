@@ -222,13 +222,16 @@ internal sealed class EditorApp : IDisposable
         }
         else
         {
+            // Studio (default): the calm set — everything else stays one click away
+            // in the Window menu
             _showGameView = true;
-            _showProjects = true;
             _showHierarchy = true;
             _showInspector = true;
-            _showFiles = true;
-            _showProfiler = true;
             _showConsole = true;
+            _showProjects = false;
+            _showFiles = false;
+            _showProfiler = false;
+            _showShip = false;
         }
     }
 
