@@ -321,7 +321,7 @@ internal sealed class GameHostSession : IDisposable
 
         try
         {
-            _game.DrawHosted(viewportTarget, clearColor: new float4(0.043f, 0.071f, 0.125f, 1f));
+            _game.DrawHosted(viewportTarget, clearColor: new float4(0.0745f, 0.1059f, 0.1686f, 1f));   // #131B2B — matches the editor chrome
         }
         catch (Exception ex)
         {

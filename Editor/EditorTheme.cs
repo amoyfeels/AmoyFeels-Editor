@@ -9,12 +9,12 @@ namespace AmoyFeels.Editor;
 /// </summary>
 internal static class EditorTheme
 {
-    public static BFloat4 Accent { get; private set; } = new(0.220f, 0.816f, 0.769f, 1.00f);
-    public static BFloat4 AccentDim { get; private set; } = new(0.145f, 0.560f, 0.525f, 1.00f);
-    public static readonly BFloat4 Ok = new(0.290f, 0.871f, 0.502f, 1.00f);
-    public static readonly BFloat4 Warn = new(1.000f, 0.706f, 0.329f, 1.00f);
-    public static readonly BFloat4 Bad = new(0.973f, 0.443f, 0.443f, 1.00f);
-    public static readonly BFloat4 Dim = new(0.540f, 0.630f, 0.745f, 1.00f);
+    public static BFloat4 Accent { get; private set; } = new(0.357f, 0.569f, 0.639f, 1.00f);   // #5B91A3
+    public static BFloat4 AccentDim { get; private set; } = new(0.200f, 0.314f, 0.380f, 1.00f);   // #335061
+    public static readonly BFloat4 Ok = new(0.455f, 0.776f, 0.616f, 1.00f);   // #74C69D
+    public static readonly BFloat4 Warn = new(0.914f, 0.769f, 0.416f, 1.00f);   // #E9C46A
+    public static readonly BFloat4 Bad = new(0.906f, 0.435f, 0.318f, 1.00f);   // #E76F51
+    public static readonly BFloat4 Dim = new(0.510f, 0.596f, 0.608f, 1.00f);   // #82989B — 5.7:1 on bg
 
     /// <summary>
     /// Loads a crisp OS TrueType UI font before the first frame (falls back cleanly to
@@ -111,13 +111,13 @@ internal static class EditorTheme
                 new BFloat4(0.961f, 0.686f, 0.310f, 1f),
                 new BFloat4(0.680f, 0.460f, 0.180f, 1f)
             ),
-            _ => ( // AmoyFeelsNavy
-                new BFloat4(0.055f, 0.086f, 0.149f, 1f),
-                new BFloat4(0.043f, 0.071f, 0.125f, 1f),
-                new BFloat4(0.086f, 0.133f, 0.220f, 1f),
-                new BFloat4(0.133f, 0.196f, 0.302f, 1f),
-                new BFloat4(0.220f, 0.816f, 0.769f, 1f),
-                new BFloat4(0.145f, 0.560f, 0.525f, 1f)
+            _ => ( // AmoyFeelsNavy — brand palette: #131B2B #2F4A63 #5B91A3 #CFEAE0
+                new BFloat4(0.0745f, 0.1059f, 0.1686f, 1f),   // bg    #131B2B
+                new BFloat4(0.0549f, 0.0824f, 0.1294f, 1f),   // child #0E1521 (bg x 0.82)
+                new BFloat4(0.1843f, 0.2902f, 0.3882f, 1f),   // frame #2F4A63
+                new BFloat4(0.2706f, 0.4392f, 0.5137f, 1f),   // border #457083 (3.2:1 on bg)
+                new BFloat4(0.3569f, 0.5686f, 0.6392f, 1f),   // accent #5B91A3
+                new BFloat4(0.2000f, 0.3137f, 0.3804f, 1f)    // accentDim #335061
             ),
         };
 
@@ -125,38 +125,38 @@ internal static class EditorTheme
         AccentDim = palette.accDim;
 
         var c = style.Colors;
-        c[(int)ImGuiCol.Text] = new BFloat4(0.875f, 0.906f, 0.961f, 1.00f);
+        c[(int)ImGuiCol.Text] = new BFloat4(0.812f, 0.918f, 0.878f, 1.00f);   // #CFEAE0
         c[(int)ImGuiCol.TextDisabled] = Dim;
         c[(int)ImGuiCol.WindowBg] = palette.bg;
         c[(int)ImGuiCol.ChildBg] = palette.child;
-        c[(int)ImGuiCol.PopupBg] = new BFloat4(palette.bg.X + 0.02f, palette.bg.Y + 0.025f, palette.bg.Z + 0.035f, 0.98f);
+        c[(int)ImGuiCol.PopupBg] = new BFloat4(palette.bg.X + 0.016f, palette.bg.Y + 0.020f, palette.bg.Z + 0.028f, 0.98f);
         c[(int)ImGuiCol.Border] = palette.border;
         c[(int)ImGuiCol.BorderShadow] = new BFloat4(0f, 0f, 0f, 0f);
         c[(int)ImGuiCol.FrameBg] = palette.frame;
-        c[(int)ImGuiCol.FrameBgHovered] = new BFloat4(palette.frame.X + 0.03f, palette.frame.Y + 0.045f, palette.frame.Z + 0.065f, 1f);
-        c[(int)ImGuiCol.FrameBgActive] = new BFloat4(palette.frame.X + 0.06f, palette.frame.Y + 0.08f, palette.frame.Z + 0.11f, 1f);
+        c[(int)ImGuiCol.FrameBgHovered] = new BFloat4(palette.frame.X + 0.024f, palette.frame.Y + 0.034f, palette.frame.Z + 0.050f, 1f);
+        c[(int)ImGuiCol.FrameBgActive] = new BFloat4(palette.frame.X + 0.048f, palette.frame.Y + 0.066f, palette.frame.Z + 0.096f, 1f);
         c[(int)ImGuiCol.TitleBg] = palette.child;
-        c[(int)ImGuiCol.TitleBgActive] = new BFloat4(palette.bg.X + 0.01f, palette.bg.Y + 0.015f, palette.bg.Z + 0.02f, 1f);
+        c[(int)ImGuiCol.TitleBgActive] = new BFloat4(palette.bg.X + 0.008f, palette.bg.Y + 0.012f, palette.bg.Z + 0.018f, 1f);
         c[(int)ImGuiCol.TitleBgCollapsed] = new BFloat4(palette.child.X, palette.child.Y, palette.child.Z, 0.85f);
-        c[(int)ImGuiCol.MenuBarBg] = new BFloat4(palette.bg.X + 0.01f, palette.bg.Y + 0.015f, palette.bg.Z + 0.02f, 1f);
+        c[(int)ImGuiCol.MenuBarBg] = new BFloat4(palette.bg.X + 0.008f, palette.bg.Y + 0.012f, palette.bg.Z + 0.018f, 1f);
         c[(int)ImGuiCol.ScrollbarBg] = new BFloat4(palette.child.X, palette.child.Y, palette.child.Z, 0.60f);
         c[(int)ImGuiCol.ScrollbarGrab] = palette.border;
-        c[(int)ImGuiCol.ScrollbarGrabHovered] = new BFloat4(palette.border.X + 0.07f, palette.border.Y + 0.09f, palette.border.Z + 0.12f, 1f);
+        c[(int)ImGuiCol.ScrollbarGrabHovered] = new BFloat4(palette.border.X + 0.05f, palette.border.Y + 0.065f, palette.border.Z + 0.085f, 1f);
         c[(int)ImGuiCol.ScrollbarGrabActive] = AccentDim;
         c[(int)ImGuiCol.CheckMark] = Accent;
         c[(int)ImGuiCol.SliderGrab] = AccentDim;
         c[(int)ImGuiCol.SliderGrabActive] = Accent;
         c[(int)ImGuiCol.Button] = palette.frame;
-        c[(int)ImGuiCol.ButtonHovered] = new BFloat4(palette.frame.X + 0.05f, palette.frame.Y + 0.075f, palette.frame.Z + 0.11f, 1f);
+        c[(int)ImGuiCol.ButtonHovered] = new BFloat4(palette.frame.X + 0.040f, palette.frame.Y + 0.055f, palette.frame.Z + 0.080f, 1f);
         c[(int)ImGuiCol.ButtonActive] = AccentDim;
-        c[(int)ImGuiCol.Header] = new BFloat4(palette.frame.X + 0.02f, palette.frame.Y + 0.03f, palette.frame.Z + 0.04f, 1f);
-        c[(int)ImGuiCol.HeaderHovered] = new BFloat4(palette.frame.X + 0.05f, palette.frame.Y + 0.075f, palette.frame.Z + 0.11f, 1f);
+        c[(int)ImGuiCol.Header] = new BFloat4(palette.frame.X + 0.016f, palette.frame.Y + 0.024f, palette.frame.Z + 0.034f, 1f);
+        c[(int)ImGuiCol.HeaderHovered] = new BFloat4(palette.frame.X + 0.040f, palette.frame.Y + 0.055f, palette.frame.Z + 0.080f, 1f);
         c[(int)ImGuiCol.HeaderActive] = new BFloat4(AccentDim.X, AccentDim.Y, AccentDim.Z, 0.85f);
         c[(int)ImGuiCol.Separator] = palette.border;
         c[(int)ImGuiCol.SeparatorHovered] = AccentDim;
         c[(int)ImGuiCol.SeparatorActive] = Accent;
         c[(int)ImGuiCol.Tab] = palette.child;
-        c[(int)ImGuiCol.TabHovered] = new BFloat4(palette.frame.X + 0.04f, palette.frame.Y + 0.06f, palette.frame.Z + 0.09f, 1f);
+        c[(int)ImGuiCol.TabHovered] = new BFloat4(palette.frame.X + 0.030f, palette.frame.Y + 0.045f, palette.frame.Z + 0.065f, 1f);
         c[(int)ImGuiCol.TabSelected] = palette.frame;
         c[(int)ImGuiCol.TabSelectedOverline] = Accent;
         c[(int)ImGuiCol.TabDimmed] = palette.child;
@@ -168,6 +168,9 @@ internal static class EditorTheme
         c[(int)ImGuiCol.TableHeaderBg] = palette.frame;
         c[(int)ImGuiCol.TableBorderStrong] = palette.border;
         c[(int)ImGuiCol.TableBorderLight] = new BFloat4(palette.border.X, palette.border.Y, palette.border.Z, 0.75f);
+        c[(int)ImGuiCol.TextSelectedBg] = new BFloat4(Accent.X, Accent.Y, Accent.Z, 0.35f);
+        c[(int)ImGuiCol.NavCursor] = new BFloat4(Accent.X, Accent.Y, Accent.Z, 0.90f);
+        c[(int)ImGuiCol.DragDropTarget] = new BFloat4(Accent.X, Accent.Y, Accent.Z, 0.65f);
         c[(int)ImGuiCol.TableRowBg] = new BFloat4(0f, 0f, 0f, 0f);
         c[(int)ImGuiCol.TableRowBgAlt] = new BFloat4(palette.frame.X, palette.frame.Y, palette.frame.Z, 0.35f);
     }

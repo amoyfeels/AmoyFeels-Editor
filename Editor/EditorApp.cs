@@ -644,7 +644,7 @@ internal sealed class EditorApp : IDisposable
             drawList.AddRectFilled(
                 paneTopLeft,
                 new BFloat2(paneTopLeft.X + availW, paneTopLeft.Y + availH),
-                0xFF000000u);
+                0xFF2B1B13u);   // #131B2B — letterbox matches the chrome, not pure black
 
             if (_viewportTexId != 0 && _viewportTarget is not null)
             {
