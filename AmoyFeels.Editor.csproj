@@ -19,6 +19,8 @@
     <!-- AmoyFeels Engine SDK runtime packages (from local amoyfeels-local NuGet feed). -->
     <PackageReference Include="AmoyFeels.Hosting" Version="$(AmoyFeelsVersion)" />
     <PackageReference Include="AmoyFeels.Packs" Version="$(AmoyFeelsVersion)" />
+    <PackageReference Include="AmoyFeels.Assets" Version="$(AmoyFeelsVersion)" />
+    <PackageReference Include="AmoyFeels.Audio" Version="$(AmoyFeelsVersion)" />
     <PackageReference Include="AmoyFeels.CrashLog" Version="$(AmoyFeelsVersion)" />
     <PackageReference Include="AmoyFeels.VulkanMac" Version="$(AmoyFeelsVersion)" Condition="$([MSBuild]::IsOSPlatform('OSX'))" />
 

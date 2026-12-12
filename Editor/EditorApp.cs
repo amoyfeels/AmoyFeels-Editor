@@ -57,7 +57,6 @@ internal sealed class EditorApp : IDisposable
     // Project Files state
     private readonly ImGuiInputBuffer _fileFilter = new(128);
     private string? _selectedFilePath;
-    private string _selectedFilePreview = "";
 
     // New Project / Settings inputs
     private bool _showNewProjectForm;
@@ -90,6 +89,24 @@ internal sealed class EditorApp : IDisposable
     private bool _logInfo = true;
     private bool _logWarn = true;
     private bool _logError = true;
+
+    // Inspector selection model: an engine hierarchy node (default) or a project file —
+    // the Inspector always shows the LAST selected thing
+    private bool _selIsFile;
+
+    // file preview caches — (re)loaded in UpdateBeforeFrame, OUTSIDE BeginFrame/EndFrame
+    // (CreateTexture2D / DestroyTexture2D are frame-illegal; audio devices are churny)
+    private string? _previewTextPath;
+    private string _previewText = "";
+    private bool _previewTextTruncated;
+    private string? _previewImagePath;
+    private Texture2D? _previewImageTexture;
+    private ulong _previewImageTex;
+    private int2 _previewImageSize;
+    private string? _previewImageError;
+    private string? _previewAudioPath;
+    private Audio? _previewAudioDevice;
+    private MusicPlayer? _previewMusic;
 
     public EditorApp(
         AppWindow window,
@@ -144,6 +161,7 @@ internal sealed class EditorApp : IDisposable
     public void UpdateBeforeFrame(float realDelta)
     {
         TickLayoutPersistence(realDelta);
+        TickFilePreview();
 
         if (_viewportTarget is null ||
             _viewportTarget.Width != _desiredViewportSize.X ||
@@ -389,6 +407,12 @@ internal sealed class EditorApp : IDisposable
     }
 
     // ------------------------------------------------------------------ Game View (Zero-Copy Vulkan!)
+
+    private static readonly string[] PreviewTextExt =
+        [".cs", ".csproj", ".md", ".txt", ".json", ".xml", ".csv", ".ini", ".yml", ".yaml",
+         ".py", ".sh", ".tmx", ".tmj", ".slnx", ".props", ".gitignore", ".shader"];
+    private static readonly string[] PreviewImageExt = [".png", ".jpg", ".jpeg", ".bmp", ".tga", ".gif"];
+    private static readonly string[] PreviewAudioExt = [".wav", ".ogg", ".mp3", ".flac"];
 
     private static readonly (string Label, int W, int H)[] s_aspectTemplates =
     [
@@ -838,7 +862,7 @@ internal sealed class EditorApp : IDisposable
         if (_selectedNode == "Game") rootFlags |= ImGuiTreeNodeFlags.Selected;
 
         var rootOpen = ImGui.TreeNodeEx($"{g.Title}", rootFlags);
-        if (ImGui.IsItemClicked()) { _selectedNode = "Game"; _selectedBusName = null; }
+        if (ImGui.IsItemClicked()) { _selectedNode = "Game"; _selectedBusName = null; _selIsFile = false; }
 
         if (rootOpen)
         {
@@ -848,7 +872,7 @@ internal sealed class EditorApp : IDisposable
             var audioFlags = ImGuiTreeNodeFlags.DefaultOpen | ImGuiTreeNodeFlags.OpenOnArrow | ImGuiTreeNodeFlags.SpanAvailWidth;
             if (_selectedNode == "Audio") audioFlags |= ImGuiTreeNodeFlags.Selected;
             var audioOpen = ImGui.TreeNodeEx("Audio", audioFlags);
-            if (ImGui.IsItemClicked()) { _selectedNode = "Audio"; _selectedBusName = null; }
+            if (ImGui.IsItemClicked()) { _selectedNode = "Audio"; _selectedBusName = null; _selIsFile = false; }
             if (audioOpen)
             {
                 if (g.ActiveAudio is { } audio)
@@ -859,7 +883,7 @@ internal sealed class EditorApp : IDisposable
                         if (_selectedNode == "Bus" && _selectedBusName == bus.Name)
                             leafFlags |= ImGuiTreeNodeFlags.Selected;
                         ImGui.TreeNodeEx($"Bus: {bus.Name}", leafFlags);
-                        if (ImGui.IsItemClicked()) { _selectedNode = "Bus"; _selectedBusName = bus.Name; }
+                        if (ImGui.IsItemClicked()) { _selectedNode = "Bus"; _selectedBusName = bus.Name; _selIsFile = false; }
                     }
                 }
                 ImGui.TreePop();
@@ -876,7 +900,7 @@ internal sealed class EditorApp : IDisposable
         var flags = ImGuiTreeNodeFlags.Leaf | ImGuiTreeNodeFlags.NoTreePushOnOpen | ImGuiTreeNodeFlags.SpanAvailWidth;
         if (_selectedNode == name) flags |= ImGuiTreeNodeFlags.Selected;
         ImGui.TreeNodeEx($"{name}", flags);
-        if (ImGui.IsItemClicked()) { _selectedNode = name; _selectedBusName = null; }
+        if (ImGui.IsItemClicked()) { _selectedNode = name; _selectedBusName = null; _selIsFile = false; }
     }
 
     // ------------------------------------------------------------------ Inspector
@@ -889,19 +913,28 @@ internal sealed class EditorApp : IDisposable
             return;
         }
 
+        // the Inspector shows the LAST selected thing: a project file or an engine node
+        if (_selIsFile && _selectedFilePath is { } file)
+            DrawFileInspector(file);
+        else
+            DrawEngineInspector();
+
+        ImGui.End();
+    }
+
+    private void DrawEngineInspector()
+    {
         var g = _session.ActiveGame;
         if (g is null)
         {
-            // cause + next action, never a dead end
             ImGui.TextColored(EditorTheme.Dim, "No game mounted.");
             ImGui.TextWrapped(_session.Mode == SessionMode.Error
                 ? "The last load failed — the reason is in the Console. Press Retry Build & Reload in the Game View."
                 : "Open a project in Projects & SDK to mount its live state here.");
-            ImGui.End();
             return;
         }
 
-        const float labelX = 96f;   // the value column: dim labels left, bright values right
+        const float labelX = 96f;
         void Row(string label, string value)
         {
             ImGui.TextColored(EditorTheme.Dim, label);
@@ -914,75 +947,304 @@ internal sealed class EditorApp : IDisposable
             ImGui.SameLine(0, 8);
             ImGui.Separator();
         }
-
-        ImGui.TextColored(EditorTheme.Accent, $"Game | {g.Title}");   // the one accent
-
-        Head("Session");
-        var (modeCol, modeLbl) = _session.Mode switch
+        void TimeSection()
         {
-            SessionMode.Playing => (EditorTheme.Ok, "Playing"),
-            SessionMode.EditPreview => (EditorTheme.Accent, "Edit Preview"),
-            SessionMode.Paused => (EditorTheme.Warn, "Paused"),
-            SessionMode.Building => (EditorTheme.Warn, "Building"),
-            SessionMode.Error => (EditorTheme.Bad, "Error"),
-            _ => (EditorTheme.Dim, "Idle"),
-        };
-        ImGui.TextColored(EditorTheme.Dim, "Mode");
-        ImGui.SameLine(labelX);
-        ImGui.TextColored(modeCol, modeLbl);   // colored = a real state signal
-        Row("Reloads", $"{_session.ReloadCount}");
-        Row("Last Build", $"{_session.LastBuildSeconds:F2}s");
-        Row("Frame", $"{g.CurrentFrame}");
-
-        Head("Viewport");
-        Row("Design Size", $"{g.DefaultWidth} x {g.DefaultHeight}");
-        Row("Viewport", $"{_desiredViewportSize.X} x {_desiredViewportSize.Y}");
-        Row("Aspect", _settings.GameViewAspect switch
+            var paused = g.IsGameplayPaused;
+            if (ImGui.Checkbox("Paused", ref paused))
+                g.IsGameplayPaused = paused;
+            var scale = g.GameplayTimeScale;
+            ImGui.SetNextItemWidth(-1f);
+            if (ImGui.SliderFloat("Timescale", ref scale, 0f, 3f, "%.2fx"))
+                g.GameplayTimeScale = scale;
+            Row("Frame", $"{g.CurrentFrame}");
+        }
+        void BusControls(Bus bus)
         {
-            GameViewAspectMode.GameBase => "Game Base",
-            GameViewAspectMode.Ratio => $"{_settings.AspectRatioW}:{_settings.AspectRatioH}",
-            GameViewAspectMode.Custom => $"{_settings.CustomWidth} x {_settings.CustomHeight}",
-            _ => "Free",
-        });
+            var gain = bus.Gain;
+            ImGui.SetNextItemWidth(-1f);
+            if (ImGui.SliderFloat($"##gain{bus.Name}", ref gain, 0f, 1f, "%.2f"))
+                bus.Gain = gain;
+            var mute = bus.Mute;
+            if (ImGui.Checkbox($"Mute##mute{bus.Name}", ref mute))
+                bus.Mute = mute;
+            ImGui.SameLine();
+            var solo = bus.Solo;
+            if (ImGui.Checkbox($"Solo##solo{bus.Name}", ref solo))
+                bus.Solo = solo;
+            ImGui.TextColored(EditorTheme.Dim, $"  effective {bus.EffectiveGain:F2}");
+        }
 
-        Head("Time");
-        var paused = g.IsGameplayPaused;
-        if (ImGui.Checkbox("Paused", ref paused))
-            g.IsGameplayPaused = paused;
-        var scale = g.GameplayTimeScale;
-        ImGui.SetNextItemWidth(-1f);
-        if (ImGui.SliderFloat("Timescale", ref scale, 0f, 3f, "%.2fx"))
-            g.GameplayTimeScale = scale;
+        switch (_selectedNode)
+        {
+            case "Time":
+                ImGui.TextColored(EditorTheme.Accent, "Time | gameplay clock");
+                Head("Clock");
+                TimeSection();
+                break;
 
-        Head("Audio");
-        var audio = g.ActiveAudio;
-        if (audio is null)
-            ImGui.TextColored(EditorTheme.Dim, "Not touched by the game yet.");
+            case "Renderer":
+                ImGui.TextColored(EditorTheme.Accent, "Renderer | Vulkan stats");
+                Head("Last Frame");
+                var rs = _renderer.Stats;
+                Row("Draw Calls", $"{rs.DrawCalls}");
+                Row("Batches", $"{rs.Batches}");
+                Row("Sprites", $"{rs.SpritesDrawn}");
+                Row("Tex Binds", $"{rs.TextureBinds}");
+                Row("Vertices", $"{rs.Vertices}");
+                Row("Indices", $"{rs.Indices}");
+                Row("Present Mode", _renderer.PresentModeName);
+                break;
+
+            case "Audio" or "Bus":
+                var inBus = _selectedNode == "Bus" && _selectedBusName is not null;
+                ImGui.TextColored(EditorTheme.Accent, inBus ? $"Bus | {_selectedBusName}" : "Audio | mixer");
+                Head("Mixer");
+                var audio = g.ActiveAudio;
+                if (audio is null)
+                {
+                    ImGui.TextColored(EditorTheme.Dim, "Not touched by the game yet.");
+                    break;
+                }
+                Row("Silent", audio.Silent ? "yes" : "no");
+                if (inBus && audio.FindBus(_selectedBusName!) is { } bus)
+                    BusControls(bus);
+                else
+                    foreach (var b in audio.Buses)
+                    {
+                        ImGui.TextColored(EditorTheme.Dim, b.Name);
+                        BusControls(b);
+                    }
+                break;
+
+            default: // the Game root
+                ImGui.TextColored(EditorTheme.Accent, $"Game | {g.Title}");
+                Head("Session");
+                var (modeCol, modeLbl) = _session.Mode switch
+                {
+                    SessionMode.Playing => (EditorTheme.Ok, "Playing"),
+                    SessionMode.EditPreview => (EditorTheme.Accent, "Edit Preview"),
+                    SessionMode.Paused => (EditorTheme.Warn, "Paused"),
+                    SessionMode.Building => (EditorTheme.Warn, "Building"),
+                    SessionMode.Error => (EditorTheme.Bad, "Error"),
+                    _ => (EditorTheme.Dim, "Idle"),
+                };
+                ImGui.TextColored(EditorTheme.Dim, "Mode");
+                ImGui.SameLine(labelX);
+                ImGui.TextColored(modeCol, modeLbl);
+                Row("Reloads", $"{_session.ReloadCount}");
+                Row("Last Build", $"{_session.LastBuildSeconds:F2}s");
+                Head("Viewport");
+                Row("Design Size", $"{g.DefaultWidth} x {g.DefaultHeight}");
+                Row("Viewport", $"{_desiredViewportSize.X} x {_desiredViewportSize.Y}");
+                Row("Aspect", _settings.GameViewAspect switch
+                {
+                    GameViewAspectMode.GameBase => "Game Base",
+                    GameViewAspectMode.Ratio => $"{_settings.AspectRatioW}:{_settings.AspectRatioH}",
+                    GameViewAspectMode.Custom => $"{_settings.CustomWidth} x {_settings.CustomHeight}",
+                    _ => "Free",
+                });
+                Head("Time");
+                TimeSection();
+                break;
+        }
+    }
+
+    private void DrawFileInspector(string file)
+    {
+        ImGui.TextColored(EditorTheme.Accent, $"File | {Path.GetFileName(file)}");
+        ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.Dim);
+        ImGui.TextWrapped($"{file}");
+        ImGui.PopStyleColor();
+
+        FileInfo fi;
+        try { fi = new FileInfo(file); }
+        catch
+        {
+            ImGui.TextColored(EditorTheme.Bad, "Unreadable path.");
+            return;
+        }
+
+        const float labelX = 96f;
+        void Row(string label, string value)
+        {
+            ImGui.TextColored(EditorTheme.Dim, label);
+            ImGui.SameLine(labelX);
+            ImGui.Text($"{value}");
+        }
+
+        Row("Size", HumanBytes(fi.Length));
+        Row("Modified", fi.LastWriteTime.ToString("yyyy-MM-dd HH:mm"));
+
+        if (ImGui.Button("Open in IDE"))
+            SdkEnvironment.OpenIn(file, _settings.DefaultIde);
+        ImGui.SameLine();
+        if (ImGui.Button("Reveal"))
+            SdkEnvironment.OpenIn(file, "folder");
+        ImGui.Separator();
+
+        var ext = Path.GetExtension(file).ToLowerInvariant();
+        if (PreviewImageExt.Contains(ext))
+        {
+            if (_previewImageError is not null)
+                ImGui.TextColored(EditorTheme.Bad, $"Image failed to load: {_previewImageError}");
+            else if (_previewImageTex == 0)
+                ImGui.TextColored(EditorTheme.Dim, "Loading image…");
+            else
+            {
+                var avail = ImGui.GetContentRegionAvail();
+                var w = (float)_previewImageSize.X;
+                var h = (float)_previewImageSize.Y;
+                var s = MathF.Min(MathF.Min(avail.X / MathF.Max(1f, w), avail.Y / MathF.Max(1f, h)), 8f);
+                _overlay.Image(_previewImageTex, new float2(MathF.Max(1f, w * s), MathF.Max(1f, h * s)));
+                ImGui.TextColored(EditorTheme.Dim, $"{_previewImageSize.X} x {_previewImageSize.Y} px");
+            }
+        }
+        else if (PreviewAudioExt.Contains(ext))
+        {
+            var playing = _previewMusic is { IsPlaying: true };
+            if (ImGui.Button(playing ? "Stop" : "Play"))
+            {
+                if (playing)
+                    StopPreviewAudio();
+                else
+                {
+                    _previewAudioDevice ??= new Audio();
+                    _previewMusic = _previewAudioDevice.Music;
+                    if (_previewMusic is { } m)
+                    {
+                        _previewAudioPath = file;
+                        m.Play(file, loop: false);
+                    }
+                    else
+                        ImGui.TextColored(EditorTheme.Warn, "No audio device available.");
+                }
+            }
+            ImGui.SameLine();
+            ImGui.TextColored(EditorTheme.Dim, playing ? "playing…" : "preview");
+            if (ext == ".wav" && TryReadWavInfo(file, out var w))
+            {
+                Row("Channels", $"{w.Channels}");
+                Row("Sample Rate", $"{w.Rate} Hz");
+                Row("Bits", $"{w.Bits}");
+                Row("Duration", w.Duration);
+            }
+        }
+        else if (PreviewTextExt.Contains(ext))
+        {
+            ImGui.BeginChild("FileTextPreview", new BFloat2(0, 0));
+            ImGui.Text($"{_previewText}");
+            if (_previewTextTruncated)
+                ImGui.TextColored(EditorTheme.Dim, "… truncated at 256 KB");
+            ImGui.EndChild();
+        }
         else
         {
-            Row("Silent", audio.Silent ? "yes" : "no");
-            Row("Buses", $"{audio.Buses.Count()}");
+            ImGui.TextColored(EditorTheme.Dim, $"No preview for {ext} files — use Open in IDE.");
+        }
+    }
 
-            if (_selectedNode == "Bus" && _selectedBusName is not null &&
-                g.ActiveAudio?.FindBus(_selectedBusName) is { } bus)
+    private void TickFilePreview()
+    {
+        var file = _selIsFile ? _selectedFilePath : null;
+
+        if (_previewAudioPath is { } playing && playing != file)
+            StopPreviewAudio();
+        if (file is null || !PreviewImageExt.Contains(Path.GetExtension(file).ToLowerInvariant()))
+            FreePreviewImage();
+        if (file is null)
+        {
+            _previewTextPath = null;
+            return;
+        }
+
+        var ext = Path.GetExtension(file).ToLowerInvariant();
+        if (PreviewImageExt.Contains(ext) && _previewImagePath != file)
+        {
+            FreePreviewImage();
+            _previewImageError = null;
+            try
             {
-                ImGui.TextColored(EditorTheme.Dim, $"bus | {bus.Name}");
-                var gain = bus.Gain;
-                ImGui.SetNextItemWidth(-1f);
-                if (ImGui.SliderFloat("Gain", ref gain, 0f, 1f, "%.2f"))
-                    bus.Gain = gain;
-                var mute = bus.Mute;
-                if (ImGui.Checkbox("Mute", ref mute))
-                    bus.Mute = mute;
-                var solo = bus.Solo;
-                if (ImGui.Checkbox("Solo", ref solo))
-                    bus.Solo = solo;
-                Row("Effective", $"{bus.EffectiveGain:F2}");
+                var t = TextureLoader.Load(file);
+                _previewImageTexture = _renderer.CreateTexture2D(t.Width, t.Height, t.Rgba);
+                _previewImageTex = _overlay.RegisterTexture(_previewImageTexture);
+                _previewImageSize = new int2(t.Width, t.Height);
+                _previewImagePath = file;
+            }
+            catch (Exception ex)
+            {
+                _previewImagePath = file;
+                _previewImageTexture = null;
+                _previewImageTex = 0;
+                _previewImageError = ex.Message;
             }
         }
 
-        ImGui.End();
+        if (PreviewTextExt.Contains(ext) && _previewTextPath != file)
+        {
+            try
+            {
+                const int cap = 256 * 1024;
+                using var fs = File.OpenRead(file);
+                var len = (int)Math.Min(fs.Length, cap);
+                var buf = new byte[len];
+                fs.ReadExactly(buf, 0, len);
+                _previewText = System.Text.Encoding.UTF8.GetString(buf);
+                _previewTextTruncated = fs.Length > cap;
+            }
+            catch (Exception ex)
+            {
+                _previewText = $"<unreadable: {ex.Message}>";
+                _previewTextTruncated = false;
+            }
+            _previewTextPath = file;
+        }
     }
+
+    private void FreePreviewImage()
+    {
+        if (_previewImageTexture is { } tex)
+        {
+            if (_previewImageTex != 0) _overlay.UnregisterTexture(_previewImageTex);
+            _renderer.DestroyTexture2D(tex);
+            _previewImageTexture = null;
+            _previewImageTex = 0;
+            _previewImageSize = default;
+        }
+        _previewImagePath = null;
+    }
+
+    private void StopPreviewAudio()
+    {
+        _previewMusic?.Stop();
+        _previewMusic = null;
+        _previewAudioPath = null;
+    }
+
+    private static bool TryReadWavInfo(string path, out (int Channels, int Rate, int Bits, string Duration) info)
+    {
+        info = default;
+        try
+        {
+            using var fs = File.OpenRead(path);
+            Span<byte> b = stackalloc byte[44];
+            if (fs.Read(b) < 44 || b[0] != (byte)'R' || b[1] != (byte)'I') return false;
+            var ch = b[22] | (b[23] << 8);
+            var rate = b[24] | (b[25] << 8) | (b[26] << 16) | (b[27] << 24);
+            var bits = b[34] | (b[35] << 8);
+            if (ch == 0 || rate == 0) return false;
+            var bytesPerSec = rate * ch * Math.Max(1, bits / 8);
+            info = (ch, rate, bits, TimeSpan.FromSeconds((fs.Length - 44) / (double)bytesPerSec).ToString(@"mm\:ss"));
+            return true;
+        }
+        catch { return false; }
+    }
+
+    private static string HumanBytes(long n) => n switch
+    {
+        >= 1 << 20 => $"{n / (1024f * 1024f):F1} MB",
+        >= 1 << 10 => $"{n / 1024f:F1} KB",
+        _ => $"{n} B",
+    };
 
     // ------------------------------------------------------------------ Project Files
 
@@ -1006,21 +1268,9 @@ internal sealed class EditorApp : IDisposable
         ImGui.InputText("##filefilter", _fileFilter.Bytes);
         var filter = _fileFilter.Value.Trim();
 
-        ImGui.BeginChild("FileTree", new BFloat2(0, _selectedFilePath is null ? 0 : 180));
+        ImGui.BeginChild("FileTree", new BFloat2(0, 0));
         DrawDirectoryNode(active.Path, filter, 0);
         ImGui.EndChild();
-
-        if (_selectedFilePath is not null)
-        {
-            ImGui.Separator();
-            ImGui.TextColored(EditorTheme.Accent, $"{Path.GetFileName(_selectedFilePath)}");
-            ImGui.SameLine();
-            if (ImGui.Button("Open in IDE"))
-                SdkEnvironment.OpenIn(_selectedFilePath, _settings.DefaultIde);
-            ImGui.BeginChild("FilePreview", new BFloat2(0, 0));
-            ImGui.TextWrapped($"{_selectedFilePreview}");
-            ImGui.EndChild();
-        }
 
         ImGui.End();
     }
@@ -1057,37 +1307,10 @@ internal sealed class EditorApp : IDisposable
             if (ImGui.Selectable($"{name}", selected))
             {
                 _selectedFilePath = f;
-                LoadFilePreview(f);
+                _selIsFile = true;
             }
         }
     }
-
-    private void LoadFilePreview(string path)
-    {
-        try
-        {
-            var ext = Path.GetExtension(path).ToLowerInvariant();
-            if (ext is ".cs" or ".csproj" or ".md" or ".txt" or ".json" or ".xml" or ".csv" or ".ini" or ".yml" or ".yaml" or ".py" or ".sh" or ".tmx" or ".tmj")
-            {
-                var info = new FileInfo(path);
-                if (info.Length > 128 * 1024)
-                    _selectedFilePreview = $"({info.Length / 1024} KB - too large for inline preview)";
-                else
-                    _selectedFilePreview = File.ReadAllText(path);
-            }
-            else
-            {
-                var info = new FileInfo(path);
-                _selectedFilePreview = $"Binary file ({info.Length:N0} bytes)";
-            }
-        }
-        catch (Exception ex)
-        {
-            _selectedFilePreview = $"Error reading file: {ex.Message}";
-        }
-    }
-
-    // ------------------------------------------------------------------ Profiler
 
     private void DrawProfilerWindow()
     {
@@ -1373,7 +1596,7 @@ internal sealed class EditorApp : IDisposable
         {
             var entry = _projects.AddProject(path);
             _selectedFilePath = null;
-            _selectedFilePreview = "";
+            _selIsFile = false;
             _session.LoadProject(entry, startPlaying: false);
         }
         catch (Exception ex)
@@ -1408,6 +1631,10 @@ internal sealed class EditorApp : IDisposable
 
     public void Dispose()
     {
+        StopPreviewAudio();
+        _previewAudioDevice?.Dispose();
+        _previewAudioDevice = null;
+        FreePreviewImage();
         _session.Dispose();
         if (_viewportTexId != 0)
         {
