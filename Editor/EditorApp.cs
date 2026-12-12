@@ -31,6 +31,14 @@ internal sealed class EditorApp : IDisposable
     private bool _viewportFocused;
     private float2? _remappedMouse;
 
+    // 5s-debounced workspace layout save: any ImGui ini mutation (dock drag/snap end,
+    // window open/close, preset apply) re-arms the timer; 5 quiet seconds commit it.
+    private string? _layoutSignature;
+    private float _layoutSaveCountdown;
+    private float _layoutSigPoll;
+    private const float LayoutSaveDelaySec = 5f;
+    private const float LayoutSigPollSec = 0.5f;
+
     // Window visibility toggles
     private bool _showGameView = true;
     private bool _showProjects = true;
@@ -132,6 +140,8 @@ internal sealed class EditorApp : IDisposable
 
     public void UpdateBeforeFrame(float realDelta)
     {
+        TickLayoutPersistence(realDelta);
+
         if (_viewportTarget is null ||
             _viewportTarget.Width != _desiredViewportSize.X ||
             _viewportTarget.Height != _desiredViewportSize.Y)
@@ -167,6 +177,7 @@ internal sealed class EditorApp : IDisposable
             _settings.LayoutPreset = preset;
             _settings.Save();
             try { ImGui.SaveIniSettingsToDisk($"{_layoutPath}"); } catch { }
+            RefreshLayoutSignature();
             AddLog("info", $"Applied workspace layout preset: {LayoutPresets.Label(preset)}");
         }
 
@@ -371,6 +382,122 @@ internal sealed class EditorApp : IDisposable
 
     // ------------------------------------------------------------------ Game View (Zero-Copy Vulkan!)
 
+    private static readonly (string Label, int W, int H)[] s_aspectTemplates =
+    [
+        ("16:9", 16, 9), ("16:10", 16, 10), ("21:9", 21, 9), ("3:2", 3, 2),
+        ("4:3", 4, 3), ("5:4", 5, 4), ("1:1", 1, 1), ("4:5", 4, 5), ("9:16", 9, 16),
+    ];
+
+    private static string AspectModeLabel(GameViewAspectMode m) => m switch
+    {
+        GameViewAspectMode.GameBase => "Game Base",
+        GameViewAspectMode.Ratio => "Ratio",
+        GameViewAspectMode.Custom => "Custom",
+        _ => "Free",
+    };
+
+    private void DrawAspectToolbar()
+    {
+        ImGui.SameLine(0, 14);
+        var mode = _settings.GameViewAspect;
+        if (ImGui.BeginCombo("##aspectMode", AspectModeLabel(mode)))
+        {
+            foreach (var m in Enum.GetValues<GameViewAspectMode>())
+            {
+                if (ImGui.Selectable(AspectModeLabel(m), m == mode) && m != mode)
+                {
+                    _settings.GameViewAspect = m;
+                    _settings.Save();
+                }
+            }
+            ImGui.EndCombo();
+        }
+
+        if (mode == GameViewAspectMode.Ratio)
+        {
+            ImGui.SameLine(0, 8);
+            var idx = Array.FindIndex(s_aspectTemplates, t => t.W == _settings.AspectRatioW && t.H == _settings.AspectRatioH);
+            var cur = idx >= 0 ? s_aspectTemplates[idx].Label : $"{_settings.AspectRatioW}:{_settings.AspectRatioH}";
+            if (ImGui.BeginCombo("##aspectRatio", cur))
+            {
+                foreach (var t in s_aspectTemplates)
+                {
+                    var selected = t.W == _settings.AspectRatioW && t.H == _settings.AspectRatioH;
+                    if (ImGui.Selectable(t.Label, selected) && !selected)
+                    {
+                        _settings.AspectRatioW = t.W;
+                        _settings.AspectRatioH = t.H;
+                        _settings.Save();
+                    }
+                }
+                ImGui.EndCombo();
+            }
+        }
+        else if (mode == GameViewAspectMode.Custom)
+        {
+            ImGui.SameLine(0, 8);
+            ImGui.TextColored(EditorTheme.Dim, "px");
+            ImGui.SameLine(0, 4);
+            ImGui.SetNextItemWidth(76);
+            var w = _settings.CustomWidth;
+            if (ImGui.InputInt("##aspectW", ref w) && w != _settings.CustomWidth)
+            {
+                _settings.CustomWidth = Math.Clamp(w, 16, 8192);
+                _settings.Save();
+            }
+            ImGui.SameLine(0, 4);
+            ImGui.SetNextItemWidth(76);
+            var h = _settings.CustomHeight;
+            if (ImGui.InputInt("##aspectH", ref h) && h != _settings.CustomHeight)
+            {
+                _settings.CustomHeight = Math.Clamp(h, 16, 8192);
+                _settings.Save();
+            }
+        }
+    }
+
+    private void RefreshLayoutSignature()
+    {
+        try { _layoutSignature = ImGui.SaveIniSettingsToMemory().ToString(); }
+        catch { /* ini serialization unavailable */ }
+    }
+
+    private void TickLayoutPersistence(float dt)
+    {
+        _layoutSigPoll -= dt;
+        if (_layoutSigPoll <= 0f)
+        {
+            _layoutSigPoll = LayoutSigPollSec;
+            try
+            {
+                var sig = ImGui.SaveIniSettingsToMemory().ToString() ?? "";
+                if (_layoutSignature is null)
+                    _layoutSignature = sig;                     // baseline: never arm on the first poll
+                else if (sig != _layoutSignature)
+                {
+                    _layoutSignature = sig;                     // dock drag/snap end, window open/close,
+                    _layoutSaveCountdown = LayoutSaveDelaySec;  // preset apply — (re)arm the 5s timer
+                }
+            }
+            catch { /* ini serialization unavailable */ }
+        }
+
+        if (_layoutSaveCountdown > 0f)
+        {
+            _layoutSaveCountdown -= dt;
+            if (_layoutSaveCountdown <= 0f)
+            {
+                _layoutSaveCountdown = 0f;
+                try
+                {
+                    ImGui.SaveIniSettingsToDisk($"{_layoutPath}");
+                    AddLog("info", "Layout auto-saved (5s after the last change).");
+                }
+                catch { /* best effort */ }
+            }
+        }
+    }
+
     private void DrawGameViewWindow()
     {
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new BFloat2(6f, 6f));
@@ -408,6 +535,8 @@ internal sealed class EditorApp : IDisposable
             _viewportNearest = nearest;
             ReRegisterViewportTexture();
         }
+        DrawAspectToolbar();
+
         ImGui.SameLine(0, 10);
         if (_viewportTarget is not null)
         {
@@ -439,20 +568,78 @@ internal sealed class EditorApp : IDisposable
         }
         else
         {
-            var targetW = Math.Clamp(availW, 160, 2560);
-            var targetH = Math.Clamp(availH, 120, 1440);
-            if (Math.Abs(targetW - _desiredViewportSize.X) >= 4 || Math.Abs(targetH - _desiredViewportSize.Y) >= 4)
+            // 1. Resolve the aspect the viewport must honor (W,H in arbitrary units).
+            int aw;
+            int ah;
+            var game = _session.ActiveGame;
+            switch (_settings.GameViewAspect)
+            {
+                case GameViewAspectMode.GameBase:
+                    aw = game is not null ? Math.Max(1, game.DefaultWidth) : 1280;
+                    ah = game is not null ? Math.Max(1, game.DefaultHeight) : 720;
+                    break;
+                case GameViewAspectMode.Ratio:
+                    aw = Math.Max(1, _settings.AspectRatioW);
+                    ah = Math.Max(1, _settings.AspectRatioH);
+                    break;
+                case GameViewAspectMode.Custom:
+                    aw = Math.Max(16, _settings.CustomWidth);
+                    ah = Math.Max(16, _settings.CustomHeight);
+                    break;
+                default: // Free — the pane itself defines the aspect (legacy behavior)
+                    aw = availW;
+                    ah = availH;
+                    break;
+            }
+
+            // 2. Fit the aspect inside the pane (letterbox; Custom never upscales past 1:1).
+            var fit = Math.Min(availW / (float)aw, availH / (float)ah);
+            if (_settings.GameViewAspect == GameViewAspectMode.Custom)
+                fit = Math.Min(fit, 1f);
+            var drawW = Math.Max(64, (int)MathF.Round(aw * fit));
+            var drawH = Math.Max(64, (int)MathF.Round(ah * fit));
+
+            // 3. The game renders into a target of the drawn size (clamped to sane bounds).
+            var targetW = Math.Clamp(drawW, 160, 2560);
+            var targetH = Math.Clamp(drawH, 120, 1440);
+            if (Math.Abs(targetW - _desiredViewportSize.X) >= 2 || Math.Abs(targetH - _desiredViewportSize.Y) >= 2)
                 _desiredViewportSize = new int2(targetW, targetH);
 
-            var imgTopLeft = ImGui.GetCursorScreenPos();
+            var paneTopLeft = ImGui.GetCursorScreenPos();
+            var drawList = ImGui.GetWindowDrawList();
+            drawList.AddRectFilled(
+                paneTopLeft,
+                new BFloat2(paneTopLeft.X + availW, paneTopLeft.Y + availH),
+                0xFF000000u);
+
             if (_viewportTexId != 0 && _viewportTarget is not null)
             {
-                _overlay.Image(_viewportTexId, new float2(availW, availH));
+                // 4. Draw at the TARGET's true aspect (a one-frame-lagged target letterboxes
+                //    instead of stretching), centred inside the fitted rect.
+                var tw = _viewportTarget.Width;
+                var th = _viewportTarget.Height;
+                var texFit = Math.Min(drawW / (float)tw, drawH / (float)th);
+                var imgW = Math.Max(1, (int)MathF.Round(tw * texFit));
+                var imgH = Math.Max(1, (int)MathF.Round(th * texFit));
+                var imgX = paneTopLeft.X + (availW - imgW) / 2f;
+                var imgY = paneTopLeft.Y + (availH - imgH) / 2f;
+
+                ImGui.SetCursorScreenPos(new BFloat2(imgX, imgY));
+                _overlay.Image(_viewportTexId, new float2(imgW, imgH));
 
                 var mouseScreen = ImGui.GetMousePos();
-                var relX = (mouseScreen.X - imgTopLeft.X) * (_viewportTarget.Width / (float)availW);
-                var relY = (mouseScreen.Y - imgTopLeft.Y) * (_viewportTarget.Height / (float)availH);
-                _remappedMouse = new float2(relX, relY);
+                var inside = mouseScreen.X >= imgX && mouseScreen.X < imgX + imgW &&
+                             mouseScreen.Y >= imgY && mouseScreen.Y < imgY + imgH;
+                if (inside)
+                {
+                    var relX = (mouseScreen.X - imgX) * (tw / (float)imgW);
+                    var relY = (mouseScreen.Y - imgY) * (th / (float)imgH);
+                    _remappedMouse = new float2(relX, relY);
+                }
+                else
+                {
+                    _remappedMouse = null;
+                }
 
                 _viewportFocused = ImGui.IsWindowFocused() || ImGui.IsWindowHovered();
             }

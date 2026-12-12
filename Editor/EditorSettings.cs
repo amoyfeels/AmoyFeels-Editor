@@ -10,6 +10,14 @@ internal enum LayoutPresetKind
     ProjectsHub,
 }
 
+internal enum GameViewAspectMode
+{
+    Free,       // fill the pane — the pane defines the aspect
+    GameBase,   // the game's declared base size (DefaultWidth/Height)
+    Ratio,      // a known template ratio (16:9, 4:3, …)
+    Custom,     // explicit pixel W×H (never upscaled past 1:1)
+}
+
 internal enum EditorThemeKind
 {
     AmoyFeelsNavy,
@@ -32,6 +40,13 @@ internal sealed class EditorSettings
     public bool AutoHotReload { get; set; } = true;
     public int HotReloadDebounceMs { get; set; } = 300;
     public bool DefaultPixelPerfect { get; set; }
+
+    // Game View aspect control (Free = fill the pane; the others letterbox inside it)
+    public GameViewAspectMode GameViewAspect { get; set; } = GameViewAspectMode.Free;
+    public int AspectRatioW { get; set; } = 16;
+    public int AspectRatioH { get; set; } = 9;
+    public int CustomWidth { get; set; } = 1280;
+    public int CustomHeight { get; set; } = 720;
     public bool AutoLoadLastProject { get; set; } = true;
     public string DefaultIde { get; set; } = "vscode";
     public string DefaultProjectsDir { get; set; } = Path.Combine(
@@ -54,6 +69,10 @@ internal sealed class EditorSettings
                     loaded.UiScale = Math.Clamp(loaded.UiScale, 0.80f, 1.75f);
                     loaded.WindowRounding = Math.Clamp(loaded.WindowRounding, 0f, 12f);
                     loaded.HotReloadDebounceMs = Math.Clamp(loaded.HotReloadDebounceMs, 100, 2000);
+                    loaded.AspectRatioW = Math.Clamp(loaded.AspectRatioW, 1, 64);
+                    loaded.AspectRatioH = Math.Clamp(loaded.AspectRatioH, 1, 64);
+                    loaded.CustomWidth = Math.Clamp(loaded.CustomWidth, 16, 8192);
+                    loaded.CustomHeight = Math.Clamp(loaded.CustomHeight, 16, 8192);
                     return loaded;
                 }
             }
@@ -84,6 +103,11 @@ internal sealed class EditorSettings
         AutoHotReload = true;
         HotReloadDebounceMs = 300;
         DefaultPixelPerfect = false;
+        GameViewAspect = GameViewAspectMode.Free;
+        AspectRatioW = 16;
+        AspectRatioH = 9;
+        CustomWidth = 1280;
+        CustomHeight = 720;
         AutoLoadLastProject = true;
         DefaultIde = "vscode";
         DefaultProjectsDir = Path.Combine(
