@@ -346,7 +346,9 @@ internal sealed class EditorApp : IDisposable
         else
         {
             ImGui.PushStyleColor(ImGuiCol.Button, EditorTheme.AccentDim);
-            if (ImGui.Button("Play") && active is not null)
+            // ##transport: the Play MENU in this same menu bar owns the id "Play" —
+            // sharing it made Dear ImGui 1.92 raise its conflicting-ID modal on hover
+            if (ImGui.Button("Play##transport") && active is not null)
                 _session.EnterPlay();
             ImGui.PopStyleColor();
         }
