@@ -399,6 +399,7 @@ internal sealed class EditorApp : IDisposable
     private void DrawAspectToolbar()
     {
         ImGui.SameLine(0, 14);
+        ImGui.SetNextItemWidth(132f);
         var mode = _settings.GameViewAspect;
         if (ImGui.BeginCombo("##aspectMode", AspectModeLabel(mode)))
         {
@@ -415,7 +416,7 @@ internal sealed class EditorApp : IDisposable
 
         if (mode == GameViewAspectMode.Ratio)
         {
-            ImGui.SameLine(0, 8);
+            ImGui.SetNextItemWidth(118f);
             var idx = Array.FindIndex(s_aspectTemplates, t => t.W == _settings.AspectRatioW && t.H == _settings.AspectRatioH);
             var cur = idx >= 0 ? s_aspectTemplates[idx].Label : $"{_settings.AspectRatioW}:{_settings.AspectRatioH}";
             if (ImGui.BeginCombo("##aspectRatio", cur))
@@ -435,18 +436,19 @@ internal sealed class EditorApp : IDisposable
         }
         else if (mode == GameViewAspectMode.Custom)
         {
-            ImGui.SameLine(0, 8);
             ImGui.TextColored(EditorTheme.Dim, "px");
-            ImGui.SameLine(0, 4);
-            ImGui.SetNextItemWidth(76);
+            ImGui.SameLine(0, 6);
+            ImGui.SetNextItemWidth(84f);
             var w = _settings.CustomWidth;
             if (ImGui.InputInt("##aspectW", ref w) && w != _settings.CustomWidth)
             {
                 _settings.CustomWidth = Math.Clamp(w, 16, 8192);
                 _settings.Save();
             }
-            ImGui.SameLine(0, 4);
-            ImGui.SetNextItemWidth(76);
+            ImGui.SameLine(0, 6);
+            ImGui.TextColored(EditorTheme.Dim, "x");
+            ImGui.SameLine(0, 6);
+            ImGui.SetNextItemWidth(84f);
             var h = _settings.CustomHeight;
             if (ImGui.InputInt("##aspectH", ref h) && h != _settings.CustomHeight)
             {
