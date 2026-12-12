@@ -87,6 +87,9 @@ internal sealed class EditorApp : IDisposable
     private readonly object _logGate = new();
     private readonly List<ConsoleLine> _logs = [];
     private bool _logAutoScroll = true;
+    private bool _logInfo = true;
+    private bool _logWarn = true;
+    private bool _logError = true;
 
     public EditorApp(
         AppWindow window,
@@ -738,15 +741,22 @@ internal sealed class EditorApp : IDisposable
 
             ImGui.TextColored(EditorTheme.Dim, $"  {p.Path}");
 
-            if (ImGui.Button("Load")) OpenAndLoadProject(p.Path);
-            ImGui.SameLine();
-            if (ImGui.Button("IDE")) SdkEnvironment.OpenIn(p.Path, _settings.DefaultIde);
-            ImGui.SameLine();
-            if (ImGui.Button("Folder")) SdkEnvironment.OpenIn(p.Path, "folder");
-            ImGui.SameLine();
+            // row click already loads; the rest lives behind two quiet buttons
             if (ImGui.Button("Standalone")) _session.LaunchStandalone(p);
             ImGui.SameLine();
-            if (ImGui.Button("x")) toRemove = p;
+            if (ImGui.Button("..."))
+                ImGui.OpenPopup("rowctx");
+            if (ImGui.BeginPopup("rowctx"))
+            {
+                if (ImGui.MenuItem("Open in IDE"))
+                    SdkEnvironment.OpenIn(p.Path, _settings.DefaultIde);
+                if (ImGui.MenuItem("Reveal in Finder"))
+                    SdkEnvironment.OpenIn(p.Path, "folder");
+                ImGui.Separator();
+                if (ImGui.MenuItem("Remove from list"))
+                    toRemove = p;
+                ImGui.EndPopup();
+            }
 
             if (_sdk.Versions.Count > 0 && p.EngineVersion != "source")
             {
@@ -882,73 +892,93 @@ internal sealed class EditorApp : IDisposable
         var g = _session.ActiveGame;
         if (g is null)
         {
-            ImGui.TextColored(EditorTheme.Dim, "No active game loaded.");
+            // cause + next action, never a dead end
+            ImGui.TextColored(EditorTheme.Dim, "No game mounted.");
+            ImGui.TextWrapped(_session.Mode == SessionMode.Error
+                ? "The last load failed — the reason is in the Console. Press Retry Build & Reload in the Game View."
+                : "Open a project in Projects & SDK to mount its live state here.");
             ImGui.End();
             return;
         }
 
-        if (_selectedNode == "Game")
+        const float labelX = 96f;   // the value column: dim labels left, bright values right
+        void Row(string label, string value)
         {
-            ImGui.TextColored(EditorTheme.Accent, $"Game | {g.Title}");
-            ImGui.Separator();
-            ImGui.Text($"Design Size: {g.DefaultWidth} x {g.DefaultHeight}");
-            ImGui.Text($"Viewport:    {_desiredViewportSize.X} x {_desiredViewportSize.Y}");
-            ImGui.Text($"Mode:        {_session.Mode}");
-            ImGui.Text($"Reloads:     {_session.ReloadCount}");
-            ImGui.Text($"Last Build:  {_session.LastBuildSeconds:F2}s");
+            ImGui.TextColored(EditorTheme.Dim, label);
+            ImGui.SameLine(labelX);
+            ImGui.Text($"{value}");
         }
-        else if (_selectedNode == "Time")
+        void Head(string title)
         {
-            ImGui.TextColored(EditorTheme.Accent, "GameClock (gameplay)");
+            ImGui.TextColored(EditorTheme.Dim, title);
+            ImGui.SameLine(0, 8);
             ImGui.Separator();
-            var paused = g.IsGameplayPaused;
-            if (ImGui.Checkbox("Paused", ref paused))
-                g.IsGameplayPaused = paused;
-            var scale = g.GameplayTimeScale;
-            if (ImGui.SliderFloat("TimeScale", ref scale, 0f, 3f))
-                g.GameplayTimeScale = scale;
-            ImGui.Text($"Frame: {g.CurrentFrame}");
         }
-        else if (_selectedNode == "Renderer")
+
+        ImGui.TextColored(EditorTheme.Accent, $"Game | {g.Title}");   // the one accent
+
+        Head("Session");
+        var (modeCol, modeLbl) = _session.Mode switch
         {
-            var rs = _renderer.Stats;
-            ImGui.TextColored(EditorTheme.Accent, "Vulkan RendererStats");
-            ImGui.Separator();
-            ImGui.Text($"Present Mode: {_renderer.PresentModeName}");
-            ImGui.Text($"Draw Calls:   {rs.DrawCalls}");
-            ImGui.Text($"Batches:      {rs.Batches}");
-            ImGui.Text($"Sprites:      {rs.SpritesDrawn}");
-            ImGui.Text($"Tex Binds:    {rs.TextureBinds}");
-            ImGui.Text($"Vertices:     {rs.Vertices}");
-            ImGui.Text($"Indices:      {rs.Indices}");
-        }
-        else if (_selectedNode == "Audio")
+            SessionMode.Playing => (EditorTheme.Ok, "Playing"),
+            SessionMode.EditPreview => (EditorTheme.Accent, "Edit Preview"),
+            SessionMode.Paused => (EditorTheme.Warn, "Paused"),
+            SessionMode.Building => (EditorTheme.Warn, "Building"),
+            SessionMode.Error => (EditorTheme.Bad, "Error"),
+            _ => (EditorTheme.Dim, "Idle"),
+        };
+        ImGui.TextColored(EditorTheme.Dim, "Mode");
+        ImGui.SameLine(labelX);
+        ImGui.TextColored(modeCol, modeLbl);   // colored = a real state signal
+        Row("Reloads", $"{_session.ReloadCount}");
+        Row("Last Build", $"{_session.LastBuildSeconds:F2}s");
+        Row("Frame", $"{g.CurrentFrame}");
+
+        Head("Viewport");
+        Row("Design Size", $"{g.DefaultWidth} x {g.DefaultHeight}");
+        Row("Viewport", $"{_desiredViewportSize.X} x {_desiredViewportSize.Y}");
+        Row("Aspect", _settings.GameViewAspect switch
         {
-            ImGui.TextColored(EditorTheme.Accent, "Audio Mixer");
-            ImGui.Separator();
-            var audio = g.ActiveAudio;
-            if (audio is null)
-                ImGui.TextColored(EditorTheme.Dim, "Audio mixer has not been accessed by this game yet.");
-            else
+            GameViewAspectMode.GameBase => "Game Base",
+            GameViewAspectMode.Ratio => $"{_settings.AspectRatioW}:{_settings.AspectRatioH}",
+            GameViewAspectMode.Custom => $"{_settings.CustomWidth} x {_settings.CustomHeight}",
+            _ => "Free",
+        });
+
+        Head("Time");
+        var paused = g.IsGameplayPaused;
+        if (ImGui.Checkbox("Paused", ref paused))
+            g.IsGameplayPaused = paused;
+        var scale = g.GameplayTimeScale;
+        ImGui.SetNextItemWidth(-1f);
+        if (ImGui.SliderFloat("Timescale", ref scale, 0f, 3f, "%.2fx"))
+            g.GameplayTimeScale = scale;
+
+        Head("Audio");
+        var audio = g.ActiveAudio;
+        if (audio is null)
+            ImGui.TextColored(EditorTheme.Dim, "Not touched by the game yet.");
+        else
+        {
+            Row("Silent", audio.Silent ? "yes" : "no");
+            Row("Buses", $"{audio.Buses.Count()}");
+
+            if (_selectedNode == "Bus" && _selectedBusName is not null &&
+                g.ActiveAudio?.FindBus(_selectedBusName) is { } bus)
             {
-                ImGui.Text($"Silent Mode: {audio.Silent}");
-                ImGui.Text($"Buses:       {audio.Buses.Count()}");
+                ImGui.TextColored(EditorTheme.Dim, $"bus | {bus.Name}");
+                var gain = bus.Gain;
+                ImGui.SetNextItemWidth(-1f);
+                if (ImGui.SliderFloat("Gain", ref gain, 0f, 1f, "%.2f"))
+                    bus.Gain = gain;
+                var mute = bus.Mute;
+                if (ImGui.Checkbox("Mute", ref mute))
+                    bus.Mute = mute;
+                var solo = bus.Solo;
+                if (ImGui.Checkbox("Solo", ref solo))
+                    bus.Solo = solo;
+                Row("Effective", $"{bus.EffectiveGain:F2}");
             }
-        }
-        else if (_selectedNode == "Bus" && _selectedBusName is not null && g.ActiveAudio?.FindBus(_selectedBusName) is { } bus)
-        {
-            ImGui.TextColored(EditorTheme.Accent, $"Audio Bus | {bus.Name}");
-            ImGui.Separator();
-            var gain = bus.Gain;
-            if (ImGui.SliderFloat("Gain", ref gain, 0f, 1f))
-                bus.Gain = gain;
-            ImGui.Text($"Effective Gain: {bus.EffectiveGain:F2}");
-            var mute = bus.Mute;
-            if (ImGui.Checkbox("Mute", ref mute))
-                bus.Mute = mute;
-            var solo = bus.Solo;
-            if (ImGui.Checkbox("Solo", ref solo))
-                bus.Solo = solo;
         }
 
         ImGui.End();
@@ -1094,6 +1124,12 @@ internal sealed class EditorApp : IDisposable
         }
         ImGui.SameLine();
         ImGui.Checkbox("Auto-scroll", ref _logAutoScroll);
+        ImGui.SameLine(0, 16);
+        ImGui.Checkbox("Info", ref _logInfo);
+        ImGui.SameLine();
+        ImGui.Checkbox("Warn", ref _logWarn);
+        ImGui.SameLine();
+        ImGui.Checkbox("Error", ref _logError);
         ImGui.Separator();
 
         ImGui.BeginChild("ConsoleScroll", new BFloat2(0, 0));
@@ -1101,6 +1137,13 @@ internal sealed class EditorApp : IDisposable
         lock (_logGate) snap = [.. _logs];
         foreach (var l in snap)
         {
+            var show = l.Level switch
+            {
+                "error" => _logError,
+                "warn" => _logWarn,
+                _ => _logInfo,
+            };
+            if (!show) continue;
             var col = l.Level switch
             {
                 "error" => EditorTheme.Bad,
@@ -1131,7 +1174,8 @@ internal sealed class EditorApp : IDisposable
         var active = _projects.Active;
         if (active is null)
         {
-            ImGui.TextColored(EditorTheme.Dim, "Select an active project first.");
+            ImGui.TextColored(EditorTheme.Dim, "No active project.");
+            ImGui.TextWrapped("Open or create one in Projects & SDK (Window menu) — then ship it from here.");
             ImGui.End();
             return;
         }
