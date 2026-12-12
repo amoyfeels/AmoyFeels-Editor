@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Brutal.ImGuiApi;
 using BFloat2 = Brutal.Numerics.float2;
 using BFloat4 = Brutal.Numerics.float4;
@@ -6,7 +5,8 @@ using BFloat4 = Brutal.Numerics.float4;
 namespace AmoyFeels.Editor;
 
 /// <summary>
-/// Full native Dear ImGui v1.92.2 Docking workspace for AmoyFeels Editor.
+/// Full native Dear ImGui v1.92.2 Docking workspace for AmoyFeels Editor,
+/// with programmatic Layout Presets and a dedicated Editor Settings window.
 /// </summary>
 internal sealed class EditorApp : IDisposable
 {
@@ -15,11 +15,13 @@ internal sealed class EditorApp : IDisposable
     private readonly AppWindow _window;
     private readonly Renderer _renderer;
     private readonly DebugOverlay _overlay;
+    private readonly EditorSettings _settings;
     private readonly string _layoutPath;
     private readonly ProjectStore _projects = new();
     private readonly GameHostSession _session;
 
     private SdkStatusInfo _sdk;
+    private LayoutPresetKind? _pendingLayoutPreset;
 
     // Zero-copy Game View RenderTarget2D
     private RenderTarget2D? _viewportTarget;
@@ -29,7 +31,7 @@ internal sealed class EditorApp : IDisposable
     private bool _viewportFocused;
     private float2? _remappedMouse;
 
-    // Window visibility toggles (wired to Window menu & ImGui close buttons)
+    // Window visibility toggles
     private bool _showGameView = true;
     private bool _showProjects = true;
     private bool _showHierarchy = true;
@@ -38,6 +40,7 @@ internal sealed class EditorApp : IDisposable
     private bool _showProfiler = true;
     private bool _showConsole = true;
     private bool _showShip;
+    private bool _showSettings;
 
     // Hierarchy selection
     private string _selectedNode = "Game";
@@ -48,15 +51,17 @@ internal sealed class EditorApp : IDisposable
     private string? _selectedFilePath;
     private string _selectedFilePreview = "";
 
-    // New Project inputs
+    // New Project / Settings inputs
     private bool _showNewProjectForm;
     private readonly ImGuiInputBuffer _newProjName = new(128);
     private readonly ImGuiInputBuffer _newProjParent = new(512);
     private readonly ImGuiInputBuffer _manualAddPath = new(512);
+    private readonly ImGuiInputBuffer _settingsProjDir = new(512);
     private int _newProjSdkIdx;
 
     // Ship panel state
     private readonly string[] _rids = ["osx-arm64", "win-x64", "win-arm64", "linux-x64", "linux-arm64"];
+    private readonly string[] _ides = ["vscode", "rider", "cursor"];
     private int _shipRidIdx;
     private bool _shipHardened = true;
     private bool _shipping;
@@ -75,25 +80,41 @@ internal sealed class EditorApp : IDisposable
     private readonly List<ConsoleLine> _logs = [];
     private bool _logAutoScroll = true;
 
-    public EditorApp(AppWindow window, Renderer renderer, DebugOverlay overlay, string layoutPath)
+    public EditorApp(
+        AppWindow window,
+        Renderer renderer,
+        DebugOverlay overlay,
+        EditorSettings settings,
+        string layoutPath,
+        bool applyInitialLayout)
     {
         _window = window;
         _renderer = renderer;
         _overlay = overlay;
+        _settings = settings;
         _layoutPath = layoutPath;
+
+        _viewportNearest = settings.DefaultPixelPerfect;
+        _newProjParent.Set(settings.DefaultProjectsDir);
+        _settingsProjDir.Set(settings.DefaultProjectsDir);
+        if (applyInitialLayout)
+            _pendingLayoutPreset = settings.LayoutPreset;
 
         _sdk = SdkEnvironment.Probe();
         _shipRidIdx = Math.Max(0, Array.IndexOf(_rids, _sdk.HostRid));
-        _session = new GameHostSession(window, renderer, AddLog);
+        _session = new GameHostSession(window, renderer, AddLog)
+        {
+            AutoHotReload = settings.AutoHotReload,
+            HotReloadDebounceMs = settings.HotReloadDebounceMs,
+        };
 
-        AddLog("info", $"AmoyFeels Editor ready · .NET {_sdk.DotnetVersion ?? "missing"} · {_sdk.Versions.Count} SDK(s) installed");
+        AddLog("info", $"AmoyFeels Editor ready | .NET {_sdk.DotnetVersion ?? "missing"} | {_sdk.Versions.Count} SDK(s) installed");
 
         EnsureViewportTarget(_desiredViewportSize);
 
-        // Automatically open & render first frame of the last active project on startup!
-        if (_projects.Active is { } active)
+        if (_settings.AutoLoadLastProject && _projects.Active is { } active)
         {
-            AddLog("info", $"Auto-loading active project '{active.Name}' ({active.EngineVersion})…");
+            AddLog("info", $"Auto-loading active project '{active.Name}' ({active.EngineVersion})...");
             _session.LoadProject(active, startPlaying: false);
         }
     }
@@ -111,7 +132,6 @@ internal sealed class EditorApp : IDisposable
 
     public void UpdateBeforeFrame(float realDelta)
     {
-        // Recreate offscreen RenderTarget2D cleanly outside BeginFrame/EndFrame whenever Game View resized.
         if (_viewportTarget is null ||
             _viewportTarget.Width != _desiredViewportSize.X ||
             _viewportTarget.Height != _desiredViewportSize.Y)
@@ -121,7 +141,6 @@ internal sealed class EditorApp : IDisposable
 
         _session.UpdateBeforeFrame(realDelta, _desiredViewportSize, _viewportFocused, _remappedMouse);
 
-        // Update profiler rolling metrics
         var instFps = realDelta > 1e-5f ? 1f / realDelta : 60f;
         _smoothedFps = _smoothedFps * 0.9f + instFps * 0.1f;
         _lastFrameMs = realDelta * 1000f;
@@ -132,13 +151,26 @@ internal sealed class EditorApp : IDisposable
 
     public void DrawInsideFrame(float realDelta)
     {
-        // 1. Render active game (Edit Preview first-frame OR live Play) zero-copy into _viewportTarget!
+        // 1. Render active game (Edit Preview first-frame OR live Play) zero-copy into _viewportTarget
         if (_viewportTarget is not null)
             _session.DrawInsideFrame(_viewportTarget);
 
-        // 2. Build the full Dear ImGui v1.92.2 Docking studio workspace
+        // 2. Build Dear ImGui v1.92.2 Docking studio workspace
         DrawMainMenuBar();
-        ImGui.DockSpaceOverViewport();
+
+        var dockId = ImGui.GetID("AmoyFeelsDockSpace");
+        if (_pendingLayoutPreset is { } preset)
+        {
+            _pendingLayoutPreset = null;
+            ApplyPresetVisibility(preset);
+            LayoutPresets.Apply(dockId, preset);
+            _settings.LayoutPreset = preset;
+            _settings.Save();
+            try { ImGui.SaveIniSettingsToDisk($"{_layoutPath}"); } catch { }
+            AddLog("info", $"Applied workspace layout preset: {LayoutPresets.Label(preset)}");
+        }
+
+        ImGui.DockSpaceOverViewport(dockId, ImGui.GetMainViewport(), ImGuiDockNodeFlags.None);
 
         if (_showGameView) DrawGameViewWindow();
         if (_showProjects) DrawProjectsWindow();
@@ -148,6 +180,45 @@ internal sealed class EditorApp : IDisposable
         if (_showProfiler) DrawProfilerWindow();
         if (_showConsole) DrawConsoleWindow();
         if (_showShip) DrawShipWindow();
+        if (_showSettings) DrawSettingsWindow();
+    }
+
+    private void RequestLayoutPreset(LayoutPresetKind preset) => _pendingLayoutPreset = preset;
+
+    private void ApplyPresetVisibility(LayoutPresetKind preset)
+    {
+        if (preset == LayoutPresetKind.ProjectsHub)
+        {
+            _showProjects = true;
+            _showShip = true;
+            _showConsole = true;
+            _showGameView = false;
+            _showHierarchy = false;
+            _showInspector = false;
+            _showFiles = false;
+            _showProfiler = false;
+        }
+        else if (preset == LayoutPresetKind.PlayFocus)
+        {
+            _showGameView = true;
+            _showHierarchy = true;
+            _showInspector = true;
+            _showConsole = true;
+            _showProfiler = true;
+            _showProjects = false;
+            _showFiles = false;
+            _showShip = false;
+        }
+        else
+        {
+            _showGameView = true;
+            _showProjects = true;
+            _showHierarchy = true;
+            _showInspector = true;
+            _showFiles = true;
+            _showProfiler = true;
+            _showConsole = true;
+        }
     }
 
     // ------------------------------------------------------------------ Menu Bar + Transport
@@ -157,18 +228,21 @@ internal sealed class EditorApp : IDisposable
         if (!ImGui.BeginMainMenuBar())
             return;
 
-        ImGui.TextColored(EditorTheme.Accent, "◈ AmoyFeels Editor");
+        ImGui.TextColored(EditorTheme.Accent, "AmoyFeels Editor");
         ImGui.SameLine(0, 14);
 
         if (ImGui.BeginMenu("File"))
         {
-            if (ImGui.MenuItem("Open Project Folder…"))
+            if (ImGui.MenuItem("Open Project Folder..."))
             {
                 var picked = SdkEnvironment.BrowseFolder();
                 if (!string.IsNullOrEmpty(picked)) OpenAndLoadProject(picked);
             }
             if (ImGui.MenuItem("Refresh SDK Status"))
                 _sdk = SdkEnvironment.Probe();
+            ImGui.Separator();
+            if (ImGui.MenuItem("Editor Settings..."))
+                _showSettings = true;
             ImGui.Separator();
             if (ImGui.MenuItem("Quit"))
                 _window.RequestClose();
@@ -191,9 +265,31 @@ internal sealed class EditorApp : IDisposable
             ImGui.Separator();
             var hot = _session.AutoHotReload;
             if (ImGui.MenuItem("Auto Hot Reload on .cs Save", default, ref hot))
+            {
                 _session.AutoHotReload = hot;
+                _settings.AutoHotReload = hot;
+                _settings.Save();
+            }
             if (ImGui.MenuItem("Rebuild & Hot Reload Now"))
                 _session.TriggerHotReload();
+            ImGui.EndMenu();
+        }
+
+        if (ImGui.BeginMenu("Layout"))
+        {
+            foreach (var kind in Enum.GetValues<LayoutPresetKind>())
+            {
+                if (ImGui.MenuItem(LayoutPresets.Label(kind), default, _settings.LayoutPreset == kind))
+                    RequestLayoutPreset(kind);
+            }
+            ImGui.Separator();
+            if (ImGui.MenuItem("Save Current Layout"))
+            {
+                ImGui.SaveIniSettingsToDisk($"{_layoutPath}");
+                AddLog("info", "Saved workspace layout.");
+            }
+            if (ImGui.MenuItem("Reset to Default Studio Layout"))
+                RequestLayoutPreset(LayoutPresetKind.Studio);
             ImGui.EndMenu();
         }
 
@@ -208,21 +304,12 @@ internal sealed class EditorApp : IDisposable
             ImGui.MenuItem("Console", default, ref _showConsole);
             ImGui.MenuItem("Build & Ship", default, ref _showShip);
             ImGui.Separator();
-            if (ImGui.MenuItem("Save Layout Now"))
-            {
-                ImGui.SaveIniSettingsToDisk($"{_layoutPath}");
-                AddLog("info", "Saved workspace layout.");
-            }
-            if (ImGui.MenuItem("Reset Layout File (takes effect next launch)"))
-            {
-                try { if (File.Exists(_layoutPath)) File.Delete(_layoutPath); } catch { }
-                AddLog("info", "Deleted saved layout file — restart Editor for default layout.");
-            }
+            ImGui.MenuItem("Editor Settings", default, ref _showSettings);
             ImGui.EndMenu();
         }
 
-        // Inline Transport Bar (Unity/Unreal style)
-        ImGui.SameLine(0, 24);
+        // Inline Transport Bar
+        ImGui.SameLine(0, 20);
         var playing = _session.Mode == SessionMode.Playing;
         var paused = _session.Mode == SessionMode.Paused;
         var active = _projects.Active;
@@ -230,48 +317,52 @@ internal sealed class EditorApp : IDisposable
         if (playing || paused)
         {
             ImGui.PushStyleColor(ImGuiCol.Button, new BFloat4(0.75f, 0.18f, 0.18f, 1f));
-            if (ImGui.Button("■ Stop"))
+            if (ImGui.Button("Stop"))
                 _session.StopPlay(_desiredViewportSize);
             ImGui.PopStyleColor();
 
             ImGui.SameLine();
-            if (ImGui.Button(paused ? "▶ Resume" : "⏸ Pause"))
+            if (ImGui.Button(paused ? "Resume" : "Pause"))
                 _session.TogglePause();
 
             if (paused)
             {
                 ImGui.SameLine();
-                if (ImGui.Button("⏭ Step"))
+                if (ImGui.Button("Step"))
                     _session.StepOneFrame(_desiredViewportSize);
             }
         }
         else
         {
             ImGui.PushStyleColor(ImGuiCol.Button, EditorTheme.AccentDim);
-            if (ImGui.Button("▶ Play") && active is not null)
+            if (ImGui.Button("Play") && active is not null)
                 _session.EnterPlay();
             ImGui.PopStyleColor();
         }
 
         ImGui.SameLine();
-        if (ImGui.Button("↻ Reload") && active is not null && !_session.IsBuilding)
+        if (ImGui.Button("Reload") && active is not null && !_session.IsBuilding)
             _session.TriggerHotReload();
 
-        // Right-side active project & mode status badge
-        ImGui.SameLine(0, 18);
+        ImGui.SameLine();
+        if (ImGui.Button("Settings"))
+            _showSettings = !_showSettings;
+
+        // Active project & mode status
+        ImGui.SameLine(0, 16);
         if (active is not null)
         {
-            ImGui.TextColored(EditorTheme.Dim, $"{active.Name} ({active.EngineVersion})  · ");
+            ImGui.TextColored(EditorTheme.Dim, $"{active.Name} [{active.EngineVersion}]  | ");
             ImGui.SameLine(0, 4);
         }
         var (statusColor, statusLabel) = _session.Mode switch
         {
-            SessionMode.Building => (EditorTheme.Warn, "● Building…"),
-            SessionMode.EditPreview => (EditorTheme.Accent, "● Edit Preview"),
-            SessionMode.Playing => (EditorTheme.Ok, "● Playing"),
-            SessionMode.Paused => (EditorTheme.Warn, "⏸ Paused"),
-            SessionMode.Error => (EditorTheme.Bad, "● Error"),
-            _ => (EditorTheme.Dim, "○ Idle"),
+            SessionMode.Building => (EditorTheme.Warn, "[BUILDING]"),
+            SessionMode.EditPreview => (EditorTheme.Accent, "[EDIT PREVIEW]"),
+            SessionMode.Playing => (EditorTheme.Ok, "[PLAYING]"),
+            SessionMode.Paused => (EditorTheme.Warn, "[PAUSED]"),
+            SessionMode.Error => (EditorTheme.Bad, "[ERROR]"),
+            _ => (EditorTheme.Dim, "[IDLE]"),
         };
         ImGui.TextColored(statusColor, $"{statusLabel}");
 
@@ -291,13 +382,12 @@ internal sealed class EditorApp : IDisposable
             return;
         }
 
-        // Compact Game View HUD bar
         var modeText = _session.Mode switch
         {
-            SessionMode.EditPreview => "EDIT PREVIEW (First Frame · Audio Muted)",
-            SessionMode.Playing => "PLAYING LIVE (Click inside to focus input · Esc to Stop)",
-            SessionMode.Paused => "PAUSED (Use ⏭ Step or ▶ Resume)",
-            SessionMode.Building => "BUILDING PROJECT…",
+            SessionMode.EditPreview => "EDIT PREVIEW (First Frame | Audio Muted)",
+            SessionMode.Playing => "PLAYING LIVE (Click viewport for input | Esc to Stop)",
+            SessionMode.Paused => "PAUSED (Use Step or Resume)",
+            SessionMode.Building => "BUILDING PROJECT...",
             SessionMode.Error => "CRASH / BUILD ERROR",
             _ => "NO PROJECT LOADED",
         };
@@ -311,7 +401,7 @@ internal sealed class EditorApp : IDisposable
         };
         ImGui.TextColored(modeCol, $"{modeText}");
 
-        ImGui.SameLine(0, 16);
+        ImGui.SameLine(0, 14);
         var nearest = _viewportNearest;
         if (ImGui.Checkbox("Pixel-Perfect", ref nearest))
         {
@@ -321,7 +411,7 @@ internal sealed class EditorApp : IDisposable
         ImGui.SameLine(0, 10);
         if (_viewportTarget is not null)
         {
-            ImGui.TextColored(EditorTheme.Dim, $"{_viewportTarget.Width}×{_viewportTarget.Height} · {_smoothedFps:F0} FPS");
+            ImGui.TextColored(EditorTheme.Dim, $"{_viewportTarget.Width}x{_viewportTarget.Height} | {_smoothedFps:F0} FPS");
         }
 
         ImGui.Separator();
@@ -341,15 +431,14 @@ internal sealed class EditorApp : IDisposable
         else if (_session.ActiveGame is null)
         {
             if (_session.IsBuilding)
-                ImGui.TextColored(EditorTheme.Warn, "Compiling C# game assembly…");
+                ImGui.TextColored(EditorTheme.Warn, "Compiling C# game assembly...");
             else
-                ImGui.TextColored(EditorTheme.Dim, "Open or create a project in 'Projects & SDK' to see its live first frame here.");
+                ImGui.TextColored(EditorTheme.Dim, "Open or create a project in 'Projects & SDK' to render its live first frame here.");
             _viewportFocused = false;
             _remappedMouse = null;
         }
         else
         {
-            // Keep target in sync with the Game View panel size (clamped & quantized cleanly)
             var targetW = Math.Clamp(availW, 160, 2560);
             var targetH = Math.Clamp(availH, 120, 1440);
             if (Math.Abs(targetW - _desiredViewportSize.X) >= 4 || Math.Abs(targetH - _desiredViewportSize.Y) >= 4)
@@ -360,7 +449,6 @@ internal sealed class EditorApp : IDisposable
             {
                 _overlay.Image(_viewportTexId, new float2(availW, availH));
 
-                // Remap OS mouse position into the Game View's logical pixel space!
                 var mouseScreen = ImGui.GetMousePos();
                 var relX = (mouseScreen.X - imgTopLeft.X) * (_viewportTarget.Width / (float)availW);
                 var relY = (mouseScreen.Y - imgTopLeft.Y) * (_viewportTarget.Height / (float)availH);
@@ -389,16 +477,16 @@ internal sealed class EditorApp : IDisposable
             return;
         }
 
-        if (ImGui.Button(_showNewProjectForm ? "Cancel" : "+ New Project"))
+        if (ImGui.Button(_showNewProjectForm ? "Cancel" : "+ New"))
             _showNewProjectForm = !_showNewProjectForm;
         ImGui.SameLine();
-        if (ImGui.Button("Open Folder…"))
+        if (ImGui.Button("Open Folder..."))
         {
             var picked = SdkEnvironment.BrowseFolder();
             if (!string.IsNullOrEmpty(picked)) OpenAndLoadProject(picked);
         }
         ImGui.SameLine();
-        if (ImGui.Button("↻ Refresh"))
+        if (ImGui.Button("Refresh"))
         {
             _sdk = SdkEnvironment.Probe();
             _projects.RefreshMetadata();
@@ -409,11 +497,11 @@ internal sealed class EditorApp : IDisposable
             ImGui.Separator();
             ImGui.TextColored(EditorTheme.Accent, "Create New AmoyFeels Project");
             ImGui.InputText("Name", _newProjName.Bytes);
-            ImGui.InputText("Parent Folder (optional)", _newProjParent.Bytes);
+            ImGui.InputText("Parent Dir", _newProjParent.Bytes);
             if (_sdk.Versions.Count > 0)
             {
                 _newProjSdkIdx = Math.Clamp(_newProjSdkIdx, 0, _sdk.Versions.Count - 1);
-                if (ImGui.BeginCombo("SDK Version", $"{_sdk.Versions[_newProjSdkIdx]}"))
+                if (ImGui.BeginCombo("SDK", $"{_sdk.Versions[_newProjSdkIdx]}"))
                 {
                     for (var i = 0; i < _sdk.Versions.Count; i++)
                     {
@@ -450,28 +538,26 @@ internal sealed class EditorApp : IDisposable
             ImGui.PushID($"{p.Path}");
 
             if (isActive) ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.Accent);
-            if (ImGui.Selectable($"{(isActive ? "● " : "  ")}{p.Name}  [{p.EngineVersion}]", isActive))
+            if (ImGui.Selectable($"{(isActive ? "* " : "  ")}{p.Name}  [{p.EngineVersion}]", isActive))
                 OpenAndLoadProject(p.Path);
             if (isActive) ImGui.PopStyleColor();
 
-            ImGui.TextColored(EditorTheme.Dim, $"   {p.Path}");
+            ImGui.TextColored(EditorTheme.Dim, $"  {p.Path}");
 
             if (ImGui.Button("Load")) OpenAndLoadProject(p.Path);
             ImGui.SameLine();
-            if (ImGui.Button("VS Code")) SdkEnvironment.OpenIn(p.Path, "vscode");
+            if (ImGui.Button("IDE")) SdkEnvironment.OpenIn(p.Path, _settings.DefaultIde);
             ImGui.SameLine();
-            if (ImGui.Button("Finder")) SdkEnvironment.OpenIn(p.Path, "folder");
+            if (ImGui.Button("Folder")) SdkEnvironment.OpenIn(p.Path, "folder");
             ImGui.SameLine();
             if (ImGui.Button("Standalone")) _session.LaunchStandalone(p);
             ImGui.SameLine();
-            if (ImGui.Button("×")) toRemove = p;
+            if (ImGui.Button("x")) toRemove = p;
 
-            // Inline SDK version upgrade dropdown
             if (_sdk.Versions.Count > 0 && p.EngineVersion != "source")
             {
-                ImGui.SameLine();
-                ImGui.SetNextItemWidth(130f);
-                if (ImGui.BeginCombo("##sdk", $"{p.EngineVersion}"))
+                ImGui.SetNextItemWidth(145f);
+                if (ImGui.BeginCombo("SDK##ver", $"{p.EngineVersion}"))
                 {
                     foreach (var v in _sdk.Versions)
                     {
@@ -499,8 +585,7 @@ internal sealed class EditorApp : IDisposable
         }
         if (toRemove is not null) _projects.Remove(toRemove.Path);
 
-        // Quick manual path entry (helpful on Linux/Windows)
-        ImGui.SetNextItemWidth(-70f);
+        ImGui.SetNextItemWidth(-55f);
         ImGui.InputText("##addpath", _manualAddPath.Bytes);
         ImGui.SameLine();
         if (ImGui.Button("Add"))
@@ -522,7 +607,7 @@ internal sealed class EditorApp : IDisposable
         ImGui.TextColored(_sdk.VulkanOk ? EditorTheme.Ok : EditorTheme.Bad,
             $"Vulkan: {_sdk.VulkanStatus}");
         ImGui.TextColored(_sdk.AotReady ? EditorTheme.Ok : EditorTheme.Warn,
-            $"AOT Toolchain: {(_sdk.AotReady ? "ready" : "missing")} · RID: {_sdk.HostRid}");
+            $"AOT Toolchain: {(_sdk.AotReady ? "ready" : "missing")} | RID: {_sdk.HostRid}");
 
         ImGui.End();
     }
@@ -610,10 +695,10 @@ internal sealed class EditorApp : IDisposable
 
         if (_selectedNode == "Game")
         {
-            ImGui.TextColored(EditorTheme.Accent, $"Game · {g.Title}");
+            ImGui.TextColored(EditorTheme.Accent, $"Game | {g.Title}");
             ImGui.Separator();
-            ImGui.Text($"Design Size: {g.DefaultWidth} × {g.DefaultHeight}");
-            ImGui.Text($"Viewport:    {_desiredViewportSize.X} × {_desiredViewportSize.Y}");
+            ImGui.Text($"Design Size: {g.DefaultWidth} x {g.DefaultHeight}");
+            ImGui.Text($"Viewport:    {_desiredViewportSize.X} x {_desiredViewportSize.Y}");
             ImGui.Text($"Mode:        {_session.Mode}");
             ImGui.Text($"Reloads:     {_session.ReloadCount}");
             ImGui.Text($"Last Build:  {_session.LastBuildSeconds:F2}s");
@@ -658,7 +743,7 @@ internal sealed class EditorApp : IDisposable
         }
         else if (_selectedNode == "Bus" && _selectedBusName is not null && g.ActiveAudio?.FindBus(_selectedBusName) is { } bus)
         {
-            ImGui.TextColored(EditorTheme.Accent, $"Audio Bus · {bus.Name}");
+            ImGui.TextColored(EditorTheme.Accent, $"Audio Bus | {bus.Name}");
             ImGui.Separator();
             var gain = bus.Gain;
             if (ImGui.SliderFloat("Gain", ref gain, 0f, 1f))
@@ -697,7 +782,7 @@ internal sealed class EditorApp : IDisposable
         ImGui.InputText("##filefilter", _fileFilter.Bytes);
         var filter = _fileFilter.Value.Trim();
 
-        ImGui.BeginChild("FileTree", new BFloat2(0, _selectedFilePath is null ? 0 : 240));
+        ImGui.BeginChild("FileTree", new BFloat2(0, _selectedFilePath is null ? 0 : 180));
         DrawDirectoryNode(active.Path, filter, 0);
         ImGui.EndChild();
 
@@ -706,8 +791,8 @@ internal sealed class EditorApp : IDisposable
             ImGui.Separator();
             ImGui.TextColored(EditorTheme.Accent, $"{Path.GetFileName(_selectedFilePath)}");
             ImGui.SameLine();
-            if (ImGui.Button("Open in VS Code"))
-                SdkEnvironment.OpenIn(_selectedFilePath, "vscode");
+            if (ImGui.Button("Open in IDE"))
+                SdkEnvironment.OpenIn(_selectedFilePath, _settings.DefaultIde);
             ImGui.BeginChild("FilePreview", new BFloat2(0, 0));
             ImGui.TextWrapped($"{_selectedFilePreview}");
             ImGui.EndChild();
@@ -762,7 +847,7 @@ internal sealed class EditorApp : IDisposable
             {
                 var info = new FileInfo(path);
                 if (info.Length > 128 * 1024)
-                    _selectedFilePreview = $"({info.Length / 1024} KB — too large for inline preview)";
+                    _selectedFilePreview = $"({info.Length / 1024} KB - too large for inline preview)";
                 else
                     _selectedFilePreview = File.ReadAllText(path);
             }
@@ -790,8 +875,8 @@ internal sealed class EditorApp : IDisposable
 
         var rs = _renderer.Stats;
         var memMb = GC.GetTotalMemory(false) / 1_000_000.0;
-        ImGui.TextColored(EditorTheme.Accent, $"{_smoothedFps:F1} FPS  ·  {_lastFrameMs:F2} ms  ·  Heap {memMb:F1} MB");
-        ImGui.Text($"Draws: {rs.DrawCalls}  ·  Batches: {rs.Batches}  ·  Sprites: {rs.SpritesDrawn}  ·  Verts: {rs.Vertices}");
+        ImGui.TextColored(EditorTheme.Accent, $"{_smoothedFps:F1} FPS  |  {_lastFrameMs:F2} ms  |  Heap {memMb:F1} MB");
+        ImGui.Text($"Draws: {rs.DrawCalls}  |  Batches: {rs.Batches}  |  Sprites: {rs.SpritesDrawn}  |  Verts: {rs.Vertices}");
 
         ImGui.PlotLines("FPS", _fpsHist, _histCursor, $"{_smoothedFps:F0} fps", 0f, 144f, new BFloat2(-1, 64));
         ImGui.PlotLines("Frame ms", _msHist, _histCursor, $"{_lastFrameMs:F1} ms", 0f, 33.3f, new BFloat2(-1, 64));
@@ -872,29 +957,172 @@ internal sealed class EditorApp : IDisposable
         }
         ImGui.Checkbox("Hardened NativeAOT (zero IL, stripped symbols)", ref _shipHardened);
 
-        if (!_shipping && ImGui.Button("⛭ Build & Ship Release"))
+        if (!_shipping && ImGui.Button("Build & Ship Release"))
         {
             _shipping = true;
             var rid = _rids[_shipRidIdx];
             var hardened = _shipHardened;
-            _shipStatus = $"Publishing {active.Name} for {rid}…";
+            _shipStatus = $"Publishing {active.Name} for {rid}...";
             AddLog("info", _shipStatus);
             _ = SdkEnvironment.ShipProjectAsync(active.Path, rid, hardened, line => AddLog("info", "[ship] " + line))
                 .ContinueWith(t =>
                 {
                     var (ok, code, outDir, _) = t.Result;
-                    _shipStatus = ok ? $"Succeeded -> {outDir}" : $"Failed (exit {code}) — see Console";
+                    _shipStatus = ok ? $"Succeeded -> {outDir}" : $"Failed (exit {code}) - see Console";
                     AddLog(ok ? "info" : "error", _shipStatus);
                     _shipping = false;
                 });
         }
         else if (_shipping)
         {
-            ImGui.TextColored(EditorTheme.Warn, "Publishing NativeAOT release… (check Console)");
+            ImGui.TextColored(EditorTheme.Warn, "Publishing NativeAOT release... (check Console)");
         }
 
         if (!string.IsNullOrEmpty(_shipStatus))
             ImGui.TextWrapped($"{_shipStatus}");
+
+        ImGui.End();
+    }
+
+    // ------------------------------------------------------------------ Editor Settings
+
+    private void DrawSettingsWindow()
+    {
+        if (!ImGui.Begin("Editor Settings", ref _showSettings))
+        {
+            ImGui.End();
+            return;
+        }
+
+        var dirty = false;
+
+        ImGui.TextColored(EditorTheme.Accent, "Workspace Layout Presets");
+        ImGui.TextColored(EditorTheme.Dim, "Switch docked window arrangements instantly:");
+        foreach (var preset in Enum.GetValues<LayoutPresetKind>())
+        {
+            var active = _settings.LayoutPreset == preset;
+            if (active) ImGui.PushStyleColor(ImGuiCol.Button, EditorTheme.AccentDim);
+            if (ImGui.Button(LayoutPresets.Label(preset)))
+                RequestLayoutPreset(preset);
+            if (active) ImGui.PopStyleColor();
+            if (preset != LayoutPresetKind.ProjectsHub)
+                ImGui.SameLine();
+        }
+        if (ImGui.Button("Save Custom Layout"))
+        {
+            ImGui.SaveIniSettingsToDisk($"{_layoutPath}");
+            AddLog("info", "Saved current layout to editor-layout.ini.");
+        }
+
+        ImGui.Separator();
+        ImGui.TextColored(EditorTheme.Accent, "Appearance");
+
+        if (ImGui.BeginCombo("Theme", $"{_settings.Theme}"))
+        {
+            foreach (var t in Enum.GetValues<EditorThemeKind>())
+            {
+                if (ImGui.Selectable($"{t}", _settings.Theme == t))
+                {
+                    _settings.Theme = t;
+                    EditorTheme.Apply(_settings);
+                    dirty = true;
+                }
+            }
+            ImGui.EndCombo();
+        }
+
+        var scale = _settings.UiScale;
+        if (ImGui.SliderFloat("UI Scale", ref scale, 0.85f, 1.65f))
+        {
+            _settings.UiScale = scale;
+            EditorTheme.Apply(_settings);
+            dirty = true;
+        }
+
+        var rounding = _settings.WindowRounding;
+        if (ImGui.SliderFloat("Corner Rounding", ref rounding, 0f, 10f))
+        {
+            _settings.WindowRounding = rounding;
+            EditorTheme.Apply(_settings);
+            dirty = true;
+        }
+
+        ImGui.Separator();
+        ImGui.TextColored(EditorTheme.Accent, "Workflow & Hot Reload");
+
+        var hot = _settings.AutoHotReload;
+        if (ImGui.Checkbox("Auto Hot Reload when .cs files are saved", ref hot))
+        {
+            _settings.AutoHotReload = hot;
+            _session.AutoHotReload = hot;
+            dirty = true;
+        }
+
+        var debounceF = (float)_settings.HotReloadDebounceMs;
+        if (ImGui.SliderFloat("Hot Reload Debounce (ms)", ref debounceF, 100f, 1500f))
+        {
+            _settings.HotReloadDebounceMs = (int)debounceF;
+            _session.HotReloadDebounceMs = (int)debounceF;
+            dirty = true;
+        }
+
+        var pixel = _settings.DefaultPixelPerfect;
+        if (ImGui.Checkbox("Default Game View to Pixel-Perfect filtering", ref pixel))
+        {
+            _settings.DefaultPixelPerfect = pixel;
+            _viewportNearest = pixel;
+            ReRegisterViewportTexture();
+            dirty = true;
+        }
+
+        var autoLoad = _settings.AutoLoadLastProject;
+        if (ImGui.Checkbox("Auto-load active project on Editor startup", ref autoLoad))
+        {
+            _settings.AutoLoadLastProject = autoLoad;
+            dirty = true;
+        }
+
+        ImGui.Separator();
+        ImGui.TextColored(EditorTheme.Accent, "External Tools");
+
+        if (ImGui.BeginCombo("Default Code Editor", $"{_settings.DefaultIde}"))
+        {
+            foreach (var ide in _ides)
+            {
+                if (ImGui.Selectable($"{ide}", _settings.DefaultIde == ide))
+                {
+                    _settings.DefaultIde = ide;
+                    dirty = true;
+                }
+            }
+            ImGui.EndCombo();
+        }
+
+        ImGui.InputText("Default Projects Dir", _settingsProjDir.Bytes);
+        if (ImGui.Button("Apply Projects Dir"))
+        {
+            _settings.DefaultProjectsDir = _settingsProjDir.Value.Trim();
+            _newProjParent.Set(_settings.DefaultProjectsDir);
+            dirty = true;
+        }
+
+        ImGui.Separator();
+        if (ImGui.Button("Reset All Settings & Layout"))
+        {
+            _settings.ResetDefaults();
+            _settingsProjDir.Set(_settings.DefaultProjectsDir);
+            _newProjParent.Set(_settings.DefaultProjectsDir);
+            _session.AutoHotReload = _settings.AutoHotReload;
+            _session.HotReloadDebounceMs = _settings.HotReloadDebounceMs;
+            _viewportNearest = _settings.DefaultPixelPerfect;
+            ReRegisterViewportTexture();
+            EditorTheme.Apply(_settings);
+            RequestLayoutPreset(LayoutPresetKind.Studio);
+            AddLog("info", "Reset Editor Settings and workspace layout to defaults.");
+        }
+
+        if (dirty)
+            _settings.Save();
 
         ImGui.End();
     }

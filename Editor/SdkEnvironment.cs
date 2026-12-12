@@ -295,6 +295,18 @@ public sealed class {{safeName}}Game : Game
             if (OperatingSystem.IsMacOS()) Process.Start("open", ["-a", "Rider", path]);
             else Process.Start("rider", [path]);
         }
+        else if (target == "cursor")
+        {
+            if (OperatingSystem.IsMacOS())
+            {
+                try { Process.Start("cursor", [path]); }
+                catch { Process.Start("open", ["-a", "Cursor", path]); }
+            }
+            else
+            {
+                Process.Start("cursor", [path]);
+            }
+        }
     }
 
     public static string? BrowseFolder()

@@ -18,7 +18,7 @@ internal enum SessionMode
 
 /// <summary>
 /// Collectible <see cref="AssemblyLoadContext"/> that loads user game assemblies from
-/// memory (shadow-copied — zero file locks!) while sharing all <c>AmoyFeels.*</c> and
+/// memory (shadow-copied - zero file locks!) while sharing all <c>AmoyFeels.*</c> and
 /// <c>Brutal.*</c> engine assemblies with the Editor's default ALC so <see cref="Game"/>,
 /// <see cref="Renderer"/>, and <see cref="RenderTarget2D"/> preserve exact type identity.
 /// </summary>
@@ -93,6 +93,7 @@ internal sealed class GameHostSession : IDisposable
     public SessionMode Mode { get; private set; } = SessionMode.None;
     public string? LastError { get; private set; }
     public bool AutoHotReload { get; set; } = true;
+    public int HotReloadDebounceMs { get; set; } = 300;
     public bool IsBuilding => _buildTask is not null && !_buildTask.IsCompleted;
     public Game? ActiveGame => _game;
     public string? ProjectDir => _projectDir;
@@ -130,7 +131,7 @@ internal sealed class GameHostSession : IDisposable
         if (_csprojPath is null || IsBuilding)
             return;
         _resumePlayAfterReload = preservePlayState && Mode is SessionMode.Playing or SessionMode.Paused;
-        _log("info", "Hot Reload triggered — rebuilding project…");
+        _log("info", "Hot Reload triggered - rebuilding project...");
         StartAsyncBuild();
     }
 
@@ -147,7 +148,7 @@ internal sealed class GameHostSession : IDisposable
         }
         _game.IsGameplayPaused = false;
         Mode = SessionMode.Playing;
-        _log("info", $"▶ Entered Play Mode ({_game.Title})");
+        _log("info", $"Play: Entered Play Mode ({_game.Title})");
     }
 
     public void TogglePause()
@@ -157,13 +158,13 @@ internal sealed class GameHostSession : IDisposable
         {
             _game.IsGameplayPaused = true;
             Mode = SessionMode.Paused;
-            _log("info", "⏸ Paused");
+            _log("info", "Paused: Paused");
         }
         else if (Mode == SessionMode.Paused)
         {
             _game.IsGameplayPaused = false;
             Mode = SessionMode.Playing;
-            _log("info", "▶ Resumed");
+            _log("info", "Play: Resumed");
         }
     }
 
@@ -185,7 +186,7 @@ internal sealed class GameHostSession : IDisposable
     {
         if (_game is null && Mode != SessionMode.Error)
             return;
-        _log("info", "■ Stopping Play Mode — resetting clean Edit Preview…");
+        _log("info", "Stop: Stopping Play Mode - resetting clean Edit Preview...");
         if (_outputDir is not null && _csprojPath is not null)
         {
             var dll = ResolveGameDll(_csprojPath, _outputDir);
@@ -246,14 +247,14 @@ internal sealed class GameHostSession : IDisposable
         if (_pendingAutoReload && AutoHotReload && !IsBuilding)
         {
             var elapsedMs = (Stopwatch.GetTimestamp() - _lastFileChangeTicks) * 1000.0 / Stopwatch.Frequency;
-            if (elapsedMs >= 300.0)
+            if (elapsedMs >= HotReloadDebounceMs)
             {
                 _pendingAutoReload = false;
                 TriggerHotReload(preservePlayState: true);
             }
         }
 
-        // 2. Finish background build on main thread (outside BeginFrame — safe for CreateTexture2D/PostFx!)
+        // 2. Finish background build on main thread (outside BeginFrame - safe for CreateTexture2D/PostFx!)
         if (_buildTask is not null && _buildTask.IsCompleted)
         {
             var task = _buildTask;
@@ -262,7 +263,7 @@ internal sealed class GameHostSession : IDisposable
             if (!ok)
             {
                 Mode = SessionMode.Error;
-                LastError = "Build failed — see Console for compiler errors.";
+                LastError = "Build failed - see Console for compiler errors.";
                 foreach (var line in buildLog.Split('\n', StringSplitOptions.RemoveEmptyEntries))
                 {
                     if (line.Contains("error ", StringComparison.OrdinalIgnoreCase))
@@ -273,7 +274,7 @@ internal sealed class GameHostSession : IDisposable
             else
             {
                 _outputDir = outDir;
-                _log("info", $"Build succeeded ({LastBuildSeconds:F2}s) — mounting {Path.GetFileName(dllPath)}");
+                _log("info", $"Build succeeded ({LastBuildSeconds:F2}s) - mounting {Path.GetFileName(dllPath)}");
                 UnloadCurrentGame();
                 MountGameFromDll(dllPath, outDir, viewportSize, _resumePlayAfterReload);
             }
@@ -320,7 +321,7 @@ internal sealed class GameHostSession : IDisposable
         var projDir = _projectDir;
         Mode = SessionMode.Building;
         LastError = null;
-        _log("info", $"Building {Path.GetFileName(csproj)}…");
+        _log("info", $"Building {Path.GetFileName(csproj)}...");
 
         var sw = Stopwatch.StartNew();
         _buildTask = Task.Run(() =>
@@ -426,7 +427,7 @@ internal sealed class GameHostSession : IDisposable
             ReloadCount++;
             LastError = null;
             Mode = enterPlay ? SessionMode.Playing : SessionMode.EditPreview;
-            _log("info", $"Loaded '{_game.Title}' (reload #{ReloadCount}) — {(enterPlay ? "Playing" : "Edit Preview active")}");
+            _log("info", $"Loaded '{_game.Title}' (reload #{ReloadCount}) - {(enterPlay ? "Playing" : "Edit Preview active")}");
         }
         catch (Exception ex)
         {

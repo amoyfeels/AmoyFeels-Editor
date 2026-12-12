@@ -11,17 +11,20 @@ using var renderer = new Renderer(window);
 using var overlay = new DebugOverlay(renderer, window, enableDocking: true);
 renderer.Overlay = overlay;
 
-EditorTheme.Apply();
+var settings = EditorSettings.Load();
+EditorTheme.LoadSystemFont(15.5f);
+EditorTheme.Apply(settings);
 
 var layoutPath = Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
     ".amoyfeels",
     "editor-layout.ini");
 Directory.CreateDirectory(Path.GetDirectoryName(layoutPath)!);
-if (File.Exists(layoutPath))
+var hadSavedLayout = File.Exists(layoutPath);
+if (hadSavedLayout)
     ImGui.LoadIniSettingsFromDisk($"{layoutPath}");
 
-using var editor = new EditorApp(window, renderer, overlay, layoutPath);
+using var editor = new EditorApp(window, renderer, overlay, settings, layoutPath, applyInitialLayout: !hadSavedLayout);
 
 var clock = Stopwatch.StartNew();
 try
@@ -45,4 +48,5 @@ try
 finally
 {
     try { ImGui.SaveIniSettingsToDisk($"{layoutPath}"); } catch { /* best effort */ }
+    settings.Save();
 }
