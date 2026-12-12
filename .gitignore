@@ -1,0 +1,9 @@
+bin/
+obj/
+_dist/
+*.user
+.DS_Store
+.vscode/
+.idea/
+imgui.ini
+crash-reports/

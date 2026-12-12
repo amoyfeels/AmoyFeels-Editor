@@ -1,0 +1,957 @@
+using System.Diagnostics;
+using Brutal.ImGuiApi;
+using BFloat2 = Brutal.Numerics.float2;
+using BFloat4 = Brutal.Numerics.float4;
+
+namespace AmoyFeels.Editor;
+
+/// <summary>
+/// Full native Dear ImGui v1.92.2 Docking workspace for AmoyFeels Editor.
+/// </summary>
+internal sealed class EditorApp : IDisposable
+{
+    private sealed record ConsoleLine(string Time, string Level, string Text);
+
+    private readonly AppWindow _window;
+    private readonly Renderer _renderer;
+    private readonly DebugOverlay _overlay;
+    private readonly string _layoutPath;
+    private readonly ProjectStore _projects = new();
+    private readonly GameHostSession _session;
+
+    private SdkStatusInfo _sdk;
+
+    // Zero-copy Game View RenderTarget2D
+    private RenderTarget2D? _viewportTarget;
+    private ulong _viewportTexId;
+    private int2 _desiredViewportSize = new(1280, 720);
+    private bool _viewportNearest;
+    private bool _viewportFocused;
+    private float2? _remappedMouse;
+
+    // Window visibility toggles (wired to Window menu & ImGui close buttons)
+    private bool _showGameView = true;
+    private bool _showProjects = true;
+    private bool _showHierarchy = true;
+    private bool _showInspector = true;
+    private bool _showFiles = true;
+    private bool _showProfiler = true;
+    private bool _showConsole = true;
+    private bool _showShip;
+
+    // Hierarchy selection
+    private string _selectedNode = "Game";
+    private string? _selectedBusName;
+
+    // Project Files state
+    private readonly ImGuiInputBuffer _fileFilter = new(128);
+    private string? _selectedFilePath;
+    private string _selectedFilePreview = "";
+
+    // New Project inputs
+    private bool _showNewProjectForm;
+    private readonly ImGuiInputBuffer _newProjName = new(128);
+    private readonly ImGuiInputBuffer _newProjParent = new(512);
+    private readonly ImGuiInputBuffer _manualAddPath = new(512);
+    private int _newProjSdkIdx;
+
+    // Ship panel state
+    private readonly string[] _rids = ["osx-arm64", "win-x64", "win-arm64", "linux-x64", "linux-arm64"];
+    private int _shipRidIdx;
+    private bool _shipHardened = true;
+    private bool _shipping;
+    private string _shipStatus = "";
+
+    // Profiler rolling history
+    private const int HistLen = 120;
+    private readonly float[] _fpsHist = new float[HistLen];
+    private readonly float[] _msHist = new float[HistLen];
+    private int _histCursor;
+    private float _smoothedFps = 60f;
+    private float _lastFrameMs = 16.6f;
+
+    // Console log ring
+    private readonly object _logGate = new();
+    private readonly List<ConsoleLine> _logs = [];
+    private bool _logAutoScroll = true;
+
+    public EditorApp(AppWindow window, Renderer renderer, DebugOverlay overlay, string layoutPath)
+    {
+        _window = window;
+        _renderer = renderer;
+        _overlay = overlay;
+        _layoutPath = layoutPath;
+
+        _sdk = SdkEnvironment.Probe();
+        _shipRidIdx = Math.Max(0, Array.IndexOf(_rids, _sdk.HostRid));
+        _session = new GameHostSession(window, renderer, AddLog);
+
+        AddLog("info", $"AmoyFeels Editor ready · .NET {_sdk.DotnetVersion ?? "missing"} · {_sdk.Versions.Count} SDK(s) installed");
+
+        EnsureViewportTarget(_desiredViewportSize);
+
+        // Automatically open & render first frame of the last active project on startup!
+        if (_projects.Active is { } active)
+        {
+            AddLog("info", $"Auto-loading active project '{active.Name}' ({active.EngineVersion})…");
+            _session.LoadProject(active, startPlaying: false);
+        }
+    }
+
+    public void AddLog(string level, string text)
+    {
+        var entry = new ConsoleLine(DateTime.Now.ToString("HH:mm:ss"), level, text);
+        lock (_logGate)
+        {
+            _logs.Add(entry);
+            if (_logs.Count > 500)
+                _logs.RemoveRange(0, _logs.Count - 500);
+        }
+    }
+
+    public void UpdateBeforeFrame(float realDelta)
+    {
+        // Recreate offscreen RenderTarget2D cleanly outside BeginFrame/EndFrame whenever Game View resized.
+        if (_viewportTarget is null ||
+            _viewportTarget.Width != _desiredViewportSize.X ||
+            _viewportTarget.Height != _desiredViewportSize.Y)
+        {
+            EnsureViewportTarget(_desiredViewportSize);
+        }
+
+        _session.UpdateBeforeFrame(realDelta, _desiredViewportSize, _viewportFocused, _remappedMouse);
+
+        // Update profiler rolling metrics
+        var instFps = realDelta > 1e-5f ? 1f / realDelta : 60f;
+        _smoothedFps = _smoothedFps * 0.9f + instFps * 0.1f;
+        _lastFrameMs = realDelta * 1000f;
+        _fpsHist[_histCursor] = _smoothedFps;
+        _msHist[_histCursor] = _lastFrameMs;
+        _histCursor = (_histCursor + 1) % HistLen;
+    }
+
+    public void DrawInsideFrame(float realDelta)
+    {
+        // 1. Render active game (Edit Preview first-frame OR live Play) zero-copy into _viewportTarget!
+        if (_viewportTarget is not null)
+            _session.DrawInsideFrame(_viewportTarget);
+
+        // 2. Build the full Dear ImGui v1.92.2 Docking studio workspace
+        DrawMainMenuBar();
+        ImGui.DockSpaceOverViewport();
+
+        if (_showGameView) DrawGameViewWindow();
+        if (_showProjects) DrawProjectsWindow();
+        if (_showHierarchy) DrawHierarchyWindow();
+        if (_showInspector) DrawInspectorWindow();
+        if (_showFiles) DrawFilesWindow();
+        if (_showProfiler) DrawProfilerWindow();
+        if (_showConsole) DrawConsoleWindow();
+        if (_showShip) DrawShipWindow();
+    }
+
+    // ------------------------------------------------------------------ Menu Bar + Transport
+
+    private void DrawMainMenuBar()
+    {
+        if (!ImGui.BeginMainMenuBar())
+            return;
+
+        ImGui.TextColored(EditorTheme.Accent, "◈ AmoyFeels Editor");
+        ImGui.SameLine(0, 14);
+
+        if (ImGui.BeginMenu("File"))
+        {
+            if (ImGui.MenuItem("Open Project Folder…"))
+            {
+                var picked = SdkEnvironment.BrowseFolder();
+                if (!string.IsNullOrEmpty(picked)) OpenAndLoadProject(picked);
+            }
+            if (ImGui.MenuItem("Refresh SDK Status"))
+                _sdk = SdkEnvironment.Probe();
+            ImGui.Separator();
+            if (ImGui.MenuItem("Quit"))
+                _window.RequestClose();
+            ImGui.EndMenu();
+        }
+
+        if (ImGui.BeginMenu("Play"))
+        {
+            var isPlay = _session.Mode == SessionMode.Playing;
+            var isPause = _session.Mode == SessionMode.Paused;
+            if (ImGui.MenuItem(isPlay || isPause ? "Stop" : "Play"))
+            {
+                if (isPlay || isPause) _session.StopPlay(_desiredViewportSize);
+                else _session.EnterPlay();
+            }
+            if (ImGui.MenuItem(isPause ? "Resume" : "Pause", default, false, isPlay || isPause))
+                _session.TogglePause();
+            if (ImGui.MenuItem("Step 1 Frame", default, false, isPause))
+                _session.StepOneFrame(_desiredViewportSize);
+            ImGui.Separator();
+            var hot = _session.AutoHotReload;
+            if (ImGui.MenuItem("Auto Hot Reload on .cs Save", default, ref hot))
+                _session.AutoHotReload = hot;
+            if (ImGui.MenuItem("Rebuild & Hot Reload Now"))
+                _session.TriggerHotReload();
+            ImGui.EndMenu();
+        }
+
+        if (ImGui.BeginMenu("Window"))
+        {
+            ImGui.MenuItem("Game View", default, ref _showGameView);
+            ImGui.MenuItem("Projects & SDK", default, ref _showProjects);
+            ImGui.MenuItem("Hierarchy", default, ref _showHierarchy);
+            ImGui.MenuItem("Inspector", default, ref _showInspector);
+            ImGui.MenuItem("Project Files", default, ref _showFiles);
+            ImGui.MenuItem("Profiler", default, ref _showProfiler);
+            ImGui.MenuItem("Console", default, ref _showConsole);
+            ImGui.MenuItem("Build & Ship", default, ref _showShip);
+            ImGui.Separator();
+            if (ImGui.MenuItem("Save Layout Now"))
+            {
+                ImGui.SaveIniSettingsToDisk($"{_layoutPath}");
+                AddLog("info", "Saved workspace layout.");
+            }
+            if (ImGui.MenuItem("Reset Layout File (takes effect next launch)"))
+            {
+                try { if (File.Exists(_layoutPath)) File.Delete(_layoutPath); } catch { }
+                AddLog("info", "Deleted saved layout file — restart Editor for default layout.");
+            }
+            ImGui.EndMenu();
+        }
+
+        // Inline Transport Bar (Unity/Unreal style)
+        ImGui.SameLine(0, 24);
+        var playing = _session.Mode == SessionMode.Playing;
+        var paused = _session.Mode == SessionMode.Paused;
+        var active = _projects.Active;
+
+        if (playing || paused)
+        {
+            ImGui.PushStyleColor(ImGuiCol.Button, new BFloat4(0.75f, 0.18f, 0.18f, 1f));
+            if (ImGui.Button("■ Stop"))
+                _session.StopPlay(_desiredViewportSize);
+            ImGui.PopStyleColor();
+
+            ImGui.SameLine();
+            if (ImGui.Button(paused ? "▶ Resume" : "⏸ Pause"))
+                _session.TogglePause();
+
+            if (paused)
+            {
+                ImGui.SameLine();
+                if (ImGui.Button("⏭ Step"))
+                    _session.StepOneFrame(_desiredViewportSize);
+            }
+        }
+        else
+        {
+            ImGui.PushStyleColor(ImGuiCol.Button, EditorTheme.AccentDim);
+            if (ImGui.Button("▶ Play") && active is not null)
+                _session.EnterPlay();
+            ImGui.PopStyleColor();
+        }
+
+        ImGui.SameLine();
+        if (ImGui.Button("↻ Reload") && active is not null && !_session.IsBuilding)
+            _session.TriggerHotReload();
+
+        // Right-side active project & mode status badge
+        ImGui.SameLine(0, 18);
+        if (active is not null)
+        {
+            ImGui.TextColored(EditorTheme.Dim, $"{active.Name} ({active.EngineVersion})  · ");
+            ImGui.SameLine(0, 4);
+        }
+        var (statusColor, statusLabel) = _session.Mode switch
+        {
+            SessionMode.Building => (EditorTheme.Warn, "● Building…"),
+            SessionMode.EditPreview => (EditorTheme.Accent, "● Edit Preview"),
+            SessionMode.Playing => (EditorTheme.Ok, "● Playing"),
+            SessionMode.Paused => (EditorTheme.Warn, "⏸ Paused"),
+            SessionMode.Error => (EditorTheme.Bad, "● Error"),
+            _ => (EditorTheme.Dim, "○ Idle"),
+        };
+        ImGui.TextColored(statusColor, $"{statusLabel}");
+
+        ImGui.EndMainMenuBar();
+    }
+
+    // ------------------------------------------------------------------ Game View (Zero-Copy Vulkan!)
+
+    private void DrawGameViewWindow()
+    {
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new BFloat2(6f, 6f));
+        if (!ImGui.Begin("Game View", ref _showGameView))
+        {
+            _viewportFocused = false;
+            ImGui.End();
+            ImGui.PopStyleVar();
+            return;
+        }
+
+        // Compact Game View HUD bar
+        var modeText = _session.Mode switch
+        {
+            SessionMode.EditPreview => "EDIT PREVIEW (First Frame · Audio Muted)",
+            SessionMode.Playing => "PLAYING LIVE (Click inside to focus input · Esc to Stop)",
+            SessionMode.Paused => "PAUSED (Use ⏭ Step or ▶ Resume)",
+            SessionMode.Building => "BUILDING PROJECT…",
+            SessionMode.Error => "CRASH / BUILD ERROR",
+            _ => "NO PROJECT LOADED",
+        };
+        var modeCol = _session.Mode switch
+        {
+            SessionMode.Playing => EditorTheme.Ok,
+            SessionMode.EditPreview => EditorTheme.Accent,
+            SessionMode.Paused or SessionMode.Building => EditorTheme.Warn,
+            SessionMode.Error => EditorTheme.Bad,
+            _ => EditorTheme.Dim,
+        };
+        ImGui.TextColored(modeCol, $"{modeText}");
+
+        ImGui.SameLine(0, 16);
+        var nearest = _viewportNearest;
+        if (ImGui.Checkbox("Pixel-Perfect", ref nearest))
+        {
+            _viewportNearest = nearest;
+            ReRegisterViewportTexture();
+        }
+        ImGui.SameLine(0, 10);
+        if (_viewportTarget is not null)
+        {
+            ImGui.TextColored(EditorTheme.Dim, $"{_viewportTarget.Width}×{_viewportTarget.Height} · {_smoothedFps:F0} FPS");
+        }
+
+        ImGui.Separator();
+
+        var avail = ImGui.GetContentRegionAvail();
+        var availW = Math.Max(64, (int)avail.X);
+        var availH = Math.Max(64, (int)avail.Y);
+
+        if (_session.Mode == SessionMode.Error)
+        {
+            ImGui.TextColored(EditorTheme.Bad, $"{_session.LastError ?? "Unknown error"}");
+            if (ImGui.Button("Retry Build & Reload"))
+                _session.TriggerHotReload(preservePlayState: false);
+            _viewportFocused = false;
+            _remappedMouse = null;
+        }
+        else if (_session.ActiveGame is null)
+        {
+            if (_session.IsBuilding)
+                ImGui.TextColored(EditorTheme.Warn, "Compiling C# game assembly…");
+            else
+                ImGui.TextColored(EditorTheme.Dim, "Open or create a project in 'Projects & SDK' to see its live first frame here.");
+            _viewportFocused = false;
+            _remappedMouse = null;
+        }
+        else
+        {
+            // Keep target in sync with the Game View panel size (clamped & quantized cleanly)
+            var targetW = Math.Clamp(availW, 160, 2560);
+            var targetH = Math.Clamp(availH, 120, 1440);
+            if (Math.Abs(targetW - _desiredViewportSize.X) >= 4 || Math.Abs(targetH - _desiredViewportSize.Y) >= 4)
+                _desiredViewportSize = new int2(targetW, targetH);
+
+            var imgTopLeft = ImGui.GetCursorScreenPos();
+            if (_viewportTexId != 0 && _viewportTarget is not null)
+            {
+                _overlay.Image(_viewportTexId, new float2(availW, availH));
+
+                // Remap OS mouse position into the Game View's logical pixel space!
+                var mouseScreen = ImGui.GetMousePos();
+                var relX = (mouseScreen.X - imgTopLeft.X) * (_viewportTarget.Width / (float)availW);
+                var relY = (mouseScreen.Y - imgTopLeft.Y) * (_viewportTarget.Height / (float)availH);
+                _remappedMouse = new float2(relX, relY);
+
+                _viewportFocused = ImGui.IsWindowFocused() || ImGui.IsWindowHovered();
+            }
+            else
+            {
+                _viewportFocused = false;
+                _remappedMouse = null;
+            }
+        }
+
+        ImGui.End();
+        ImGui.PopStyleVar();
+    }
+
+    // ------------------------------------------------------------------ Projects & SDK
+
+    private void DrawProjectsWindow()
+    {
+        if (!ImGui.Begin("Projects & SDK", ref _showProjects))
+        {
+            ImGui.End();
+            return;
+        }
+
+        if (ImGui.Button(_showNewProjectForm ? "Cancel" : "+ New Project"))
+            _showNewProjectForm = !_showNewProjectForm;
+        ImGui.SameLine();
+        if (ImGui.Button("Open Folder…"))
+        {
+            var picked = SdkEnvironment.BrowseFolder();
+            if (!string.IsNullOrEmpty(picked)) OpenAndLoadProject(picked);
+        }
+        ImGui.SameLine();
+        if (ImGui.Button("↻ Refresh"))
+        {
+            _sdk = SdkEnvironment.Probe();
+            _projects.RefreshMetadata();
+        }
+
+        if (_showNewProjectForm)
+        {
+            ImGui.Separator();
+            ImGui.TextColored(EditorTheme.Accent, "Create New AmoyFeels Project");
+            ImGui.InputText("Name", _newProjName.Bytes);
+            ImGui.InputText("Parent Folder (optional)", _newProjParent.Bytes);
+            if (_sdk.Versions.Count > 0)
+            {
+                _newProjSdkIdx = Math.Clamp(_newProjSdkIdx, 0, _sdk.Versions.Count - 1);
+                if (ImGui.BeginCombo("SDK Version", $"{_sdk.Versions[_newProjSdkIdx]}"))
+                {
+                    for (var i = 0; i < _sdk.Versions.Count; i++)
+                    {
+                        if (ImGui.Selectable($"{_sdk.Versions[i]}", i == _newProjSdkIdx))
+                            _newProjSdkIdx = i;
+                    }
+                    ImGui.EndCombo();
+                }
+            }
+            if (ImGui.Button("Create & Open"))
+            {
+                try
+                {
+                    var sdkVer = _sdk.Versions.Count > 0 ? _sdk.Versions[_newProjSdkIdx] : "0.1.0-ci.25";
+                    var dir = SdkEnvironment.CreateNewProject(_newProjName.Value, _newProjParent.Value, sdkVer);
+                    _newProjName.Set("");
+                    _showNewProjectForm = false;
+                    OpenAndLoadProject(dir);
+                }
+                catch (Exception ex)
+                {
+                    AddLog("error", $"Create project failed: {ex.Message}");
+                }
+            }
+        }
+
+        ImGui.Separator();
+        ImGui.TextColored(EditorTheme.Accent, "Projects");
+
+        ProjectEntry? toRemove = null;
+        foreach (var p in _projects.Projects.ToArray())
+        {
+            var isActive = string.Equals(p.Path, _projects.ActivePath, StringComparison.OrdinalIgnoreCase);
+            ImGui.PushID($"{p.Path}");
+
+            if (isActive) ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.Accent);
+            if (ImGui.Selectable($"{(isActive ? "● " : "  ")}{p.Name}  [{p.EngineVersion}]", isActive))
+                OpenAndLoadProject(p.Path);
+            if (isActive) ImGui.PopStyleColor();
+
+            ImGui.TextColored(EditorTheme.Dim, $"   {p.Path}");
+
+            if (ImGui.Button("Load")) OpenAndLoadProject(p.Path);
+            ImGui.SameLine();
+            if (ImGui.Button("VS Code")) SdkEnvironment.OpenIn(p.Path, "vscode");
+            ImGui.SameLine();
+            if (ImGui.Button("Finder")) SdkEnvironment.OpenIn(p.Path, "folder");
+            ImGui.SameLine();
+            if (ImGui.Button("Standalone")) _session.LaunchStandalone(p);
+            ImGui.SameLine();
+            if (ImGui.Button("×")) toRemove = p;
+
+            // Inline SDK version upgrade dropdown
+            if (_sdk.Versions.Count > 0 && p.EngineVersion != "source")
+            {
+                ImGui.SameLine();
+                ImGui.SetNextItemWidth(130f);
+                if (ImGui.BeginCombo("##sdk", $"{p.EngineVersion}"))
+                {
+                    foreach (var v in _sdk.Versions)
+                    {
+                        if (ImGui.Selectable($"{v}", v == p.EngineVersion))
+                        {
+                            try
+                            {
+                                SdkEnvironment.UpgradeProjectSdk(p.Path, v);
+                                _projects.RefreshMetadata();
+                                AddLog("info", $"Updated {p.Name} SDK pin -> {v}");
+                                if (isActive) _session.TriggerHotReload(preservePlayState: false);
+                            }
+                            catch (Exception ex)
+                            {
+                                AddLog("error", $"SDK upgrade failed: {ex.Message}");
+                            }
+                        }
+                    }
+                    ImGui.EndCombo();
+                }
+            }
+
+            ImGui.Separator();
+            ImGui.PopID();
+        }
+        if (toRemove is not null) _projects.Remove(toRemove.Path);
+
+        // Quick manual path entry (helpful on Linux/Windows)
+        ImGui.SetNextItemWidth(-70f);
+        ImGui.InputText("##addpath", _manualAddPath.Bytes);
+        ImGui.SameLine();
+        if (ImGui.Button("Add"))
+        {
+            var raw = _manualAddPath.Value.Trim();
+            if (!string.IsNullOrEmpty(raw))
+            {
+                OpenAndLoadProject(raw);
+                _manualAddPath.Set("");
+            }
+        }
+
+        ImGui.Separator();
+        ImGui.TextColored(EditorTheme.Accent, "SDK & Environment Health");
+        ImGui.TextColored(_sdk.DotnetVersion is not null ? EditorTheme.Ok : EditorTheme.Bad,
+            $".NET SDK: {_sdk.DotnetVersion ?? "missing"}");
+        ImGui.TextColored(_sdk.FeedRegistered && _sdk.FeedMatches ? EditorTheme.Ok : EditorTheme.Warn,
+            $"NuGet Feed: {(_sdk.FeedRegistered ? $"amoyfeels-local ({_sdk.FeedPackageCount} pkgs)" : "not registered")}");
+        ImGui.TextColored(_sdk.VulkanOk ? EditorTheme.Ok : EditorTheme.Bad,
+            $"Vulkan: {_sdk.VulkanStatus}");
+        ImGui.TextColored(_sdk.AotReady ? EditorTheme.Ok : EditorTheme.Warn,
+            $"AOT Toolchain: {(_sdk.AotReady ? "ready" : "missing")} · RID: {_sdk.HostRid}");
+
+        ImGui.End();
+    }
+
+    // ------------------------------------------------------------------ Hierarchy
+
+    private void DrawHierarchyWindow()
+    {
+        if (!ImGui.Begin("Hierarchy", ref _showHierarchy))
+        {
+            ImGui.End();
+            return;
+        }
+
+        var g = _session.ActiveGame;
+        if (g is null)
+        {
+            ImGui.TextColored(EditorTheme.Dim, "Load a project to inspect its live runtime hierarchy.");
+            ImGui.End();
+            return;
+        }
+
+        var rootFlags = ImGuiTreeNodeFlags.DefaultOpen | ImGuiTreeNodeFlags.OpenOnArrow | ImGuiTreeNodeFlags.SpanAvailWidth;
+        if (_selectedNode == "Game") rootFlags |= ImGuiTreeNodeFlags.Selected;
+
+        var rootOpen = ImGui.TreeNodeEx($"{g.Title}", rootFlags);
+        if (ImGui.IsItemClicked()) { _selectedNode = "Game"; _selectedBusName = null; }
+
+        if (rootOpen)
+        {
+            DrawLeaf("Time");
+            DrawLeaf("Renderer");
+
+            var audioFlags = ImGuiTreeNodeFlags.DefaultOpen | ImGuiTreeNodeFlags.OpenOnArrow | ImGuiTreeNodeFlags.SpanAvailWidth;
+            if (_selectedNode == "Audio") audioFlags |= ImGuiTreeNodeFlags.Selected;
+            var audioOpen = ImGui.TreeNodeEx("Audio", audioFlags);
+            if (ImGui.IsItemClicked()) { _selectedNode = "Audio"; _selectedBusName = null; }
+            if (audioOpen)
+            {
+                if (g.ActiveAudio is { } audio)
+                {
+                    foreach (var bus in audio.Buses)
+                    {
+                        var leafFlags = ImGuiTreeNodeFlags.Leaf | ImGuiTreeNodeFlags.NoTreePushOnOpen | ImGuiTreeNodeFlags.SpanAvailWidth;
+                        if (_selectedNode == "Bus" && _selectedBusName == bus.Name)
+                            leafFlags |= ImGuiTreeNodeFlags.Selected;
+                        ImGui.TreeNodeEx($"Bus: {bus.Name}", leafFlags);
+                        if (ImGui.IsItemClicked()) { _selectedNode = "Bus"; _selectedBusName = bus.Name; }
+                    }
+                }
+                ImGui.TreePop();
+            }
+
+            ImGui.TreePop();
+        }
+
+        ImGui.End();
+    }
+
+    private void DrawLeaf(string name)
+    {
+        var flags = ImGuiTreeNodeFlags.Leaf | ImGuiTreeNodeFlags.NoTreePushOnOpen | ImGuiTreeNodeFlags.SpanAvailWidth;
+        if (_selectedNode == name) flags |= ImGuiTreeNodeFlags.Selected;
+        ImGui.TreeNodeEx($"{name}", flags);
+        if (ImGui.IsItemClicked()) { _selectedNode = name; _selectedBusName = null; }
+    }
+
+    // ------------------------------------------------------------------ Inspector
+
+    private void DrawInspectorWindow()
+    {
+        if (!ImGui.Begin("Inspector", ref _showInspector))
+        {
+            ImGui.End();
+            return;
+        }
+
+        var g = _session.ActiveGame;
+        if (g is null)
+        {
+            ImGui.TextColored(EditorTheme.Dim, "No active game loaded.");
+            ImGui.End();
+            return;
+        }
+
+        if (_selectedNode == "Game")
+        {
+            ImGui.TextColored(EditorTheme.Accent, $"Game · {g.Title}");
+            ImGui.Separator();
+            ImGui.Text($"Design Size: {g.DefaultWidth} × {g.DefaultHeight}");
+            ImGui.Text($"Viewport:    {_desiredViewportSize.X} × {_desiredViewportSize.Y}");
+            ImGui.Text($"Mode:        {_session.Mode}");
+            ImGui.Text($"Reloads:     {_session.ReloadCount}");
+            ImGui.Text($"Last Build:  {_session.LastBuildSeconds:F2}s");
+        }
+        else if (_selectedNode == "Time")
+        {
+            ImGui.TextColored(EditorTheme.Accent, "GameClock (gameplay)");
+            ImGui.Separator();
+            var paused = g.IsGameplayPaused;
+            if (ImGui.Checkbox("Paused", ref paused))
+                g.IsGameplayPaused = paused;
+            var scale = g.GameplayTimeScale;
+            if (ImGui.SliderFloat("TimeScale", ref scale, 0f, 3f))
+                g.GameplayTimeScale = scale;
+            ImGui.Text($"Frame: {g.CurrentFrame}");
+        }
+        else if (_selectedNode == "Renderer")
+        {
+            var rs = _renderer.Stats;
+            ImGui.TextColored(EditorTheme.Accent, "Vulkan RendererStats");
+            ImGui.Separator();
+            ImGui.Text($"Present Mode: {_renderer.PresentModeName}");
+            ImGui.Text($"Draw Calls:   {rs.DrawCalls}");
+            ImGui.Text($"Batches:      {rs.Batches}");
+            ImGui.Text($"Sprites:      {rs.SpritesDrawn}");
+            ImGui.Text($"Tex Binds:    {rs.TextureBinds}");
+            ImGui.Text($"Vertices:     {rs.Vertices}");
+            ImGui.Text($"Indices:      {rs.Indices}");
+        }
+        else if (_selectedNode == "Audio")
+        {
+            ImGui.TextColored(EditorTheme.Accent, "Audio Mixer");
+            ImGui.Separator();
+            var audio = g.ActiveAudio;
+            if (audio is null)
+                ImGui.TextColored(EditorTheme.Dim, "Audio mixer has not been accessed by this game yet.");
+            else
+            {
+                ImGui.Text($"Silent Mode: {audio.Silent}");
+                ImGui.Text($"Buses:       {audio.Buses.Count()}");
+            }
+        }
+        else if (_selectedNode == "Bus" && _selectedBusName is not null && g.ActiveAudio?.FindBus(_selectedBusName) is { } bus)
+        {
+            ImGui.TextColored(EditorTheme.Accent, $"Audio Bus · {bus.Name}");
+            ImGui.Separator();
+            var gain = bus.Gain;
+            if (ImGui.SliderFloat("Gain", ref gain, 0f, 1f))
+                bus.Gain = gain;
+            ImGui.Text($"Effective Gain: {bus.EffectiveGain:F2}");
+            var mute = bus.Mute;
+            if (ImGui.Checkbox("Mute", ref mute))
+                bus.Mute = mute;
+            var solo = bus.Solo;
+            if (ImGui.Checkbox("Solo", ref solo))
+                bus.Solo = solo;
+        }
+
+        ImGui.End();
+    }
+
+    // ------------------------------------------------------------------ Project Files
+
+    private void DrawFilesWindow()
+    {
+        if (!ImGui.Begin("Project Files", ref _showFiles))
+        {
+            ImGui.End();
+            return;
+        }
+
+        var active = _projects.Active;
+        if (active is null || !Directory.Exists(active.Path))
+        {
+            ImGui.TextColored(EditorTheme.Dim, "Select a project to browse its files.");
+            ImGui.End();
+            return;
+        }
+
+        ImGui.SetNextItemWidth(-1f);
+        ImGui.InputText("##filefilter", _fileFilter.Bytes);
+        var filter = _fileFilter.Value.Trim();
+
+        ImGui.BeginChild("FileTree", new BFloat2(0, _selectedFilePath is null ? 0 : 240));
+        DrawDirectoryNode(active.Path, filter, 0);
+        ImGui.EndChild();
+
+        if (_selectedFilePath is not null)
+        {
+            ImGui.Separator();
+            ImGui.TextColored(EditorTheme.Accent, $"{Path.GetFileName(_selectedFilePath)}");
+            ImGui.SameLine();
+            if (ImGui.Button("Open in VS Code"))
+                SdkEnvironment.OpenIn(_selectedFilePath, "vscode");
+            ImGui.BeginChild("FilePreview", new BFloat2(0, 0));
+            ImGui.TextWrapped($"{_selectedFilePreview}");
+            ImGui.EndChild();
+        }
+
+        ImGui.End();
+    }
+
+    private void DrawDirectoryNode(string dir, string filter, int depth)
+    {
+        if (depth > 6) return;
+        IEnumerable<string> subdirs;
+        IEnumerable<string> files;
+        try
+        {
+            subdirs = Directory.EnumerateDirectories(dir).OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase);
+            files = Directory.EnumerateFiles(dir).OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase);
+        }
+        catch { return; }
+
+        foreach (var d in subdirs)
+        {
+            var name = Path.GetFileName(d);
+            if (name is "bin" or "obj" or ".git" or ".vs" or "node_modules") continue;
+            if (ImGui.TreeNodeEx($"{name}/", ImGuiTreeNodeFlags.SpanAvailWidth))
+            {
+                DrawDirectoryNode(d, filter, depth + 1);
+                ImGui.TreePop();
+            }
+        }
+
+        foreach (var f in files)
+        {
+            var name = Path.GetFileName(f);
+            if (!string.IsNullOrEmpty(filter) && !name.Contains(filter, StringComparison.OrdinalIgnoreCase))
+                continue;
+            var selected = string.Equals(_selectedFilePath, f, StringComparison.OrdinalIgnoreCase);
+            if (ImGui.Selectable($"{name}", selected))
+            {
+                _selectedFilePath = f;
+                LoadFilePreview(f);
+            }
+        }
+    }
+
+    private void LoadFilePreview(string path)
+    {
+        try
+        {
+            var ext = Path.GetExtension(path).ToLowerInvariant();
+            if (ext is ".cs" or ".csproj" or ".md" or ".txt" or ".json" or ".xml" or ".csv" or ".ini" or ".yml" or ".yaml" or ".py" or ".sh" or ".tmx" or ".tmj")
+            {
+                var info = new FileInfo(path);
+                if (info.Length > 128 * 1024)
+                    _selectedFilePreview = $"({info.Length / 1024} KB — too large for inline preview)";
+                else
+                    _selectedFilePreview = File.ReadAllText(path);
+            }
+            else
+            {
+                var info = new FileInfo(path);
+                _selectedFilePreview = $"Binary file ({info.Length:N0} bytes)";
+            }
+        }
+        catch (Exception ex)
+        {
+            _selectedFilePreview = $"Error reading file: {ex.Message}";
+        }
+    }
+
+    // ------------------------------------------------------------------ Profiler
+
+    private void DrawProfilerWindow()
+    {
+        if (!ImGui.Begin("Profiler", ref _showProfiler))
+        {
+            ImGui.End();
+            return;
+        }
+
+        var rs = _renderer.Stats;
+        var memMb = GC.GetTotalMemory(false) / 1_000_000.0;
+        ImGui.TextColored(EditorTheme.Accent, $"{_smoothedFps:F1} FPS  ·  {_lastFrameMs:F2} ms  ·  Heap {memMb:F1} MB");
+        ImGui.Text($"Draws: {rs.DrawCalls}  ·  Batches: {rs.Batches}  ·  Sprites: {rs.SpritesDrawn}  ·  Verts: {rs.Vertices}");
+
+        ImGui.PlotLines("FPS", _fpsHist, _histCursor, $"{_smoothedFps:F0} fps", 0f, 144f, new BFloat2(-1, 64));
+        ImGui.PlotLines("Frame ms", _msHist, _histCursor, $"{_lastFrameMs:F1} ms", 0f, 33.3f, new BFloat2(-1, 64));
+
+        ImGui.End();
+    }
+
+    // ------------------------------------------------------------------ Console
+
+    private void DrawConsoleWindow()
+    {
+        if (!ImGui.Begin("Console", ref _showConsole))
+        {
+            ImGui.End();
+            return;
+        }
+
+        if (ImGui.Button("Clear"))
+        {
+            lock (_logGate) _logs.Clear();
+        }
+        ImGui.SameLine();
+        ImGui.Checkbox("Auto-scroll", ref _logAutoScroll);
+        ImGui.Separator();
+
+        ImGui.BeginChild("ConsoleScroll", new BFloat2(0, 0));
+        ConsoleLine[] snap;
+        lock (_logGate) snap = [.. _logs];
+        foreach (var l in snap)
+        {
+            var col = l.Level switch
+            {
+                "error" => EditorTheme.Bad,
+                "warn" => EditorTheme.Warn,
+                _ => EditorTheme.Dim,
+            };
+            ImGui.TextColored(EditorTheme.Dim, $"[{l.Time}]");
+            ImGui.SameLine();
+            ImGui.TextColored(col, $"{l.Text}");
+        }
+        if (_logAutoScroll && ImGui.GetScrollY() >= ImGui.GetScrollMaxY() - 20f)
+            ImGui.SetScrollHereY(1f);
+        ImGui.EndChild();
+
+        ImGui.End();
+    }
+
+    // ------------------------------------------------------------------ Build & Ship
+
+    private void DrawShipWindow()
+    {
+        if (!ImGui.Begin("Build & Ship", ref _showShip))
+        {
+            ImGui.End();
+            return;
+        }
+
+        var active = _projects.Active;
+        if (active is null)
+        {
+            ImGui.TextColored(EditorTheme.Dim, "Select an active project first.");
+            ImGui.End();
+            return;
+        }
+
+        ImGui.TextColored(EditorTheme.Accent, $"Publish {active.Name}");
+        ImGui.TextColored(EditorTheme.Dim, $"{active.Path}");
+        ImGui.Separator();
+
+        if (ImGui.BeginCombo("Target RID", $"{_rids[_shipRidIdx]}"))
+        {
+            for (var i = 0; i < _rids.Length; i++)
+            {
+                if (ImGui.Selectable($"{_rids[i]}", i == _shipRidIdx))
+                    _shipRidIdx = i;
+            }
+            ImGui.EndCombo();
+        }
+        ImGui.Checkbox("Hardened NativeAOT (zero IL, stripped symbols)", ref _shipHardened);
+
+        if (!_shipping && ImGui.Button("⛭ Build & Ship Release"))
+        {
+            _shipping = true;
+            var rid = _rids[_shipRidIdx];
+            var hardened = _shipHardened;
+            _shipStatus = $"Publishing {active.Name} for {rid}…";
+            AddLog("info", _shipStatus);
+            _ = SdkEnvironment.ShipProjectAsync(active.Path, rid, hardened, line => AddLog("info", "[ship] " + line))
+                .ContinueWith(t =>
+                {
+                    var (ok, code, outDir, _) = t.Result;
+                    _shipStatus = ok ? $"Succeeded -> {outDir}" : $"Failed (exit {code}) — see Console";
+                    AddLog(ok ? "info" : "error", _shipStatus);
+                    _shipping = false;
+                });
+        }
+        else if (_shipping)
+        {
+            ImGui.TextColored(EditorTheme.Warn, "Publishing NativeAOT release… (check Console)");
+        }
+
+        if (!string.IsNullOrEmpty(_shipStatus))
+            ImGui.TextWrapped($"{_shipStatus}");
+
+        ImGui.End();
+    }
+
+    // ------------------------------------------------------------------ Helpers
+
+    private void OpenAndLoadProject(string path)
+    {
+        try
+        {
+            var entry = _projects.AddProject(path);
+            _selectedFilePath = null;
+            _selectedFilePreview = "";
+            _session.LoadProject(entry, startPlaying: false);
+        }
+        catch (Exception ex)
+        {
+            AddLog("error", $"Failed to open project: {ex.Message}");
+        }
+    }
+
+    private void EnsureViewportTarget(int2 size)
+    {
+        if (_viewportTexId != 0)
+        {
+            _overlay.UnregisterTexture(_viewportTexId);
+            _viewportTexId = 0;
+        }
+        if (_viewportTarget is not null)
+        {
+            _renderer.DestroyRenderTarget(_viewportTarget);
+            _viewportTarget = null;
+        }
+
+        _viewportTarget = _renderer.CreateRenderTarget(Math.Max(16, size.X), Math.Max(16, size.Y));
+        _viewportTexId = _overlay.RegisterTexture(_viewportTarget, nearest: _viewportNearest);
+    }
+
+    private void ReRegisterViewportTexture()
+    {
+        if (_viewportTarget is null) return;
+        if (_viewportTexId != 0) _overlay.UnregisterTexture(_viewportTexId);
+        _viewportTexId = _overlay.RegisterTexture(_viewportTarget, nearest: _viewportNearest);
+    }
+
+    public void Dispose()
+    {
+        _session.Dispose();
+        if (_viewportTexId != 0)
+        {
+            _overlay.UnregisterTexture(_viewportTexId);
+            _viewportTexId = 0;
+        }
+        if (_viewportTarget is not null)
+        {
+            _renderer.DestroyRenderTarget(_viewportTarget);
+            _viewportTarget = null;
+        }
+    }
+}

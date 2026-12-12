@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>AmoyFeels.Editor</RootNamespace>
+    <AssemblyName>AmoyFeels.Editor</AssemblyName>
+    <Description>AmoyFeels Editor — Native Vulkan + Dear ImGui desktop studio for AmoyFeels Engine.</Description>
+    <!-- Pinned to the installed AmoyFeels SDK version (override with -p:AmoyFeelsVersion=...). -->
+    <AmoyFeelsVersion Condition="'$(AmoyFeelsVersion)' == ''">0.1.0-ci.25</AmoyFeelsVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- AmoyFeels Engine SDK runtime packages (from local amoyfeels-local NuGet feed). -->
+    <PackageReference Include="AmoyFeels.Hosting" Version="$(AmoyFeelsVersion)" />
+    <PackageReference Include="AmoyFeels.Packs" Version="$(AmoyFeelsVersion)" />
+    <PackageReference Include="AmoyFeels.CrashLog" Version="$(AmoyFeelsVersion)" />
+    <PackageReference Include="AmoyFeels.VulkanMac" Version="$(AmoyFeelsVersion)" Condition="$([MSBuild]::IsOSPlatform('OSX'))" />
+
+    <!-- Native Dear ImGui v1.92.2 Docking + math vocabulary (same pins as AmoyFeels.Render). -->
+    <PackageReference Include="Ahwoo.Brutal.ImGui" Version="2026.10.3" />
+    <PackageReference Include="Ahwoo.Brutal.Numerics" Version="2026.10.2" />
+  </ItemGroup>
+
+</Project>
