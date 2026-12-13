@@ -86,7 +86,6 @@ internal sealed class EditorApp : IDisposable
     private readonly object _logGate = new();
     private readonly List<ConsoleLine> _logs = [];
     private bool _logAutoScroll = true;
-    private bool _gvOptionsOpen;
     private bool _logInfo = true;
     private bool _logWarn = true;
     private bool _logError = true;
@@ -429,119 +428,110 @@ internal sealed class EditorApp : IDisposable
         _ => "Free",
     };
 
-    /// <summary>Hand-drawn triangle toggle (no font glyph dependency for the chevron).</summary>
-    private void DrawOptionsChevron()
+    /// <summary>The aspect picker: a button opening a cascading menu — Ratio and Custom
+    /// carry right-chevron submenus (ratio templates / resolution presets + add-remove).</summary>
+    private void DrawAspectPicker()
     {
-        var size = new BFloat2(20f, ImGui.GetTextLineHeight());
-        if (ImGui.InvisibleButton("##gvOptions", size))
-            _gvOptionsOpen = !_gvOptionsOpen;
-        var dl = ImGui.GetWindowDrawList();
-        var min = ImGui.GetItemRectMin();
-        var cx = min.X + size.X * 0.5f;
-        var cy = min.Y + size.Y * 0.5f;
-        var col = PackColor(ImGui.IsItemHovered() ? EditorTheme.Accent : EditorTheme.Dim);
-        var r = 4.5f;
-        if (_gvOptionsOpen)
-            dl.AddTriangleFilled(new BFloat2(cx - r, cy - 2f), new BFloat2(cx + r, cy - 2f), new BFloat2(cx, cy + 3f), col);
-        else
-            dl.AddTriangleFilled(new BFloat2(cx - 2f, cy - r), new BFloat2(cx + 3f, cy), new BFloat2(cx - 2f, cy + r), col);
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Game View options");
+        var mode = _settings.GameViewAspect;
+        var label = mode switch
+        {
+            GameViewAspectMode.GameBase => "Game Base",
+            GameViewAspectMode.Ratio => $"Ratio: {_settings.AspectRatioW}:{_settings.AspectRatioH}",
+            GameViewAspectMode.Custom => $"Custom: {_settings.CustomWidth} x {_settings.CustomHeight}",
+            _ => "Free",
+        };
+        if (ImGui.Button($"{label}##aspect"))
+            ImGui.OpenPopup("##aspectMenu");
+        if (!ImGui.BeginPopup("##aspectMenu"))
+            return;
+
+        void SetMode(GameViewAspectMode m)
+        {
+            if (_settings.GameViewAspect == m) return;
+            _settings.GameViewAspect = m;
+            _settings.Save();
+        }
+
+        if (ImGui.MenuItem("Free", default, mode == GameViewAspectMode.Free))
+            SetMode(GameViewAspectMode.Free);
+        if (ImGui.MenuItem("Game Base", default, mode == GameViewAspectMode.GameBase))
+            SetMode(GameViewAspectMode.GameBase);
+
+        if (ImGui.BeginMenu("Ratio"))
+        {
+            foreach (var t in s_aspectTemplates)
+            {
+                var selected = mode == GameViewAspectMode.Ratio
+                    && _settings.AspectRatioW == t.W && _settings.AspectRatioH == t.H;
+                if (ImGui.MenuItem(t.Label, default, selected))
+                {
+                    _settings.GameViewAspect = GameViewAspectMode.Ratio;
+                    _settings.AspectRatioW = t.W;
+                    _settings.AspectRatioH = t.H;
+                    _settings.Save();
+                }
+            }
+            ImGui.EndMenu();
+        }
+
+        if (ImGui.BeginMenu("Custom"))
+        {
+            var current = $"{_settings.CustomWidth}x{_settings.CustomHeight}";
+            if (ImGui.MenuItem($"+ add current ({_settings.CustomWidth} x {_settings.CustomHeight})")
+                && !_settings.CustomResolutions.Contains(current))
+            {
+                _settings.CustomResolutions.Add(current);
+                _settings.Save();
+            }
+            ImGui.Separator();
+            foreach (var preset in _settings.CustomResolutions)
+            {
+                if (!ImGui.MenuItem(preset.Replace("x", " x "),
+                                    default,
+                                    mode == GameViewAspectMode.Custom && current == preset))
+                    continue;
+                var parts = preset.Split('x');
+                if (parts.Length == 2 && int.TryParse(parts[0], out var pw) && int.TryParse(parts[1], out var ph))
+                {
+                    _settings.CustomWidth = Math.Clamp(pw, 16, 4096);
+                    _settings.CustomHeight = Math.Clamp(ph, 16, 4096);
+                    _settings.Save();
+                }
+            }
+            ImGui.Separator();
+            if (ImGui.MenuItem($"- remove current ({_settings.CustomWidth} x {_settings.CustomHeight})")
+                && _settings.CustomResolutions.Contains(current))
+            {
+                _settings.CustomResolutions.Remove(current);
+                _settings.Save();
+            }
+            ImGui.EndMenu();
+        }
+
+        ImGui.EndPopup();
     }
 
-    private static uint PackColor(BFloat4 c) =>
-        ((uint)(c.W * 255) << 24) | ((uint)(c.Z * 255) << 16) | ((uint)(c.Y * 255) << 8) | (uint)(c.X * 255);
-
-    private void DrawAspectToolbar()
+    /// <summary>Inline W x H editors, shown on the toolbar row while Custom is active.</summary>
+    private void DrawCustomSizeInputs()
     {
-        ImGui.SameLine(0, 14);
-        ImGui.SetNextItemWidth(132f);
-        var mode = _settings.GameViewAspect;
-        if (ImGui.BeginCombo("##aspectMode", AspectModeLabel(mode)))
+        ImGui.TextColored(EditorTheme.Dim, "px");
+        ImGui.SameLine(0, 6);
+        ImGui.SetNextItemWidth(84f);
+        var w = _settings.CustomWidth;
+        if (ImGui.InputInt("##aspectW", ref w) && w != _settings.CustomWidth)
         {
-            foreach (var m in Enum.GetValues<GameViewAspectMode>())
-            {
-                if (ImGui.Selectable(AspectModeLabel(m), m == mode) && m != mode)
-                {
-                    _settings.GameViewAspect = m;
-                    _settings.Save();
-                }
-            }
-            ImGui.EndCombo();
+            _settings.CustomWidth = Math.Clamp(w, 16, 4096);
+            _settings.Save();
         }
-
-        if (mode == GameViewAspectMode.Ratio)
+        ImGui.SameLine(0, 6);
+        ImGui.TextColored(EditorTheme.Dim, "x");
+        ImGui.SameLine(0, 6);
+        ImGui.SetNextItemWidth(84f);
+        var h = _settings.CustomHeight;
+        if (ImGui.InputInt("##aspectH", ref h) && h != _settings.CustomHeight)
         {
-            ImGui.SetNextItemWidth(118f);
-            var idx = Array.FindIndex(s_aspectTemplates, t => t.W == _settings.AspectRatioW && t.H == _settings.AspectRatioH);
-            var cur = idx >= 0 ? s_aspectTemplates[idx].Label : $"{_settings.AspectRatioW}:{_settings.AspectRatioH}";
-            if (ImGui.BeginCombo("##aspectRatio", cur))
-            {
-                foreach (var t in s_aspectTemplates)
-                {
-                    var selected = t.W == _settings.AspectRatioW && t.H == _settings.AspectRatioH;
-                    if (ImGui.Selectable(t.Label, selected) && !selected)
-                    {
-                        _settings.AspectRatioW = t.W;
-                        _settings.AspectRatioH = t.H;
-                        _settings.Save();
-                    }
-                }
-                ImGui.EndCombo();
-            }
-        }
-        else if (mode == GameViewAspectMode.Custom)
-        {
-            ImGui.TextColored(EditorTheme.Dim, "px");
-            ImGui.SameLine(0, 6);
-            ImGui.SetNextItemWidth(84f);
-            var w = _settings.CustomWidth;
-            if (ImGui.InputInt("##aspectW", ref w) && w != _settings.CustomWidth)
-            {
-                _settings.CustomWidth = Math.Clamp(w, 16, 4096);
-                _settings.Save();
-            }
-            ImGui.SameLine(0, 6);
-            ImGui.TextColored(EditorTheme.Dim, "x");
-            ImGui.SameLine(0, 6);
-            ImGui.SetNextItemWidth(84f);
-            var h = _settings.CustomHeight;
-            if (ImGui.InputInt("##aspectH", ref h) && h != _settings.CustomHeight)
-            {
-                _settings.CustomHeight = Math.Clamp(h, 16, 4096);
-                _settings.Save();
-            }
-            ImGui.SameLine(0, 10);
-            if (ImGui.BeginCombo("##customPresets", "presets"))
-            {
-                var current = $"{_settings.CustomWidth}x{_settings.CustomHeight}";
-                if (ImGui.Selectable($"+ add current ({_settings.CustomWidth} x {_settings.CustomHeight})")
-                    && !_settings.CustomResolutions.Contains(current))
-                {
-                    _settings.CustomResolutions.Add(current);
-                    _settings.Save();
-                }
-                ImGui.Separator();
-                foreach (var preset in _settings.CustomResolutions)
-                {
-                    if (!ImGui.Selectable(preset.Replace("x", " x ")))
-                        continue;
-                    var parts = preset.Split('x');
-                    if (parts.Length == 2 && int.TryParse(parts[0], out var pw) && int.TryParse(parts[1], out var ph))
-                    {
-                        _settings.CustomWidth = Math.Clamp(pw, 16, 4096);
-                        _settings.CustomHeight = Math.Clamp(ph, 16, 4096);
-                        _settings.Save();
-                    }
-                }
-                ImGui.Separator();
-                if (_settings.CustomResolutions.Contains(current) && ImGui.Selectable($"- remove current ({_settings.CustomWidth} x {_settings.CustomHeight})"))
-                {
-                    _settings.CustomResolutions.Remove(current);
-                    _settings.Save();
-                }
-                ImGui.EndCombo();
-            }
+            _settings.CustomHeight = Math.Clamp(h, 16, 4096);
+            _settings.Save();
         }
     }
 
@@ -598,20 +588,19 @@ internal sealed class EditorApp : IDisposable
             return;
         }
 
-        // compact: one chevron row — transport + status live in the menu bar,
-        // the options live behind the triangle
-        DrawOptionsChevron();
-        if (_gvOptionsOpen)
+        // compact row: Pixel-Perfect + the cascading aspect picker (Ratio ▸ / Custom ▸)
+        var nearest = _viewportNearest;
+        if (ImGui.Checkbox("Pixel-Perfect", ref nearest))
         {
-            ImGui.SameLine(0, 8);
-            var nearest = _viewportNearest;
-            if (ImGui.Checkbox("Pixel-Perfect", ref nearest))
-            {
-                _viewportNearest = nearest;
-                ReRegisterViewportTexture();
-            }
-            ImGui.SameLine(0, 12);
-            DrawAspectToolbar();
+            _viewportNearest = nearest;
+            ReRegisterViewportTexture();
+        }
+        ImGui.SameLine(0, 12);
+        DrawAspectPicker();
+        if (_settings.GameViewAspect == GameViewAspectMode.Custom)
+        {
+            ImGui.SameLine(0, 10);
+            DrawCustomSizeInputs();
         }
 
         ImGui.Separator();
