@@ -12,7 +12,7 @@
     <AssemblyName>AmoyFeels.Editor</AssemblyName>
     <Description>AmoyFeels Editor — Native Vulkan + Dear ImGui desktop studio for AmoyFeels Engine.</Description>
     <!-- Pinned to the installed AmoyFeels SDK version (override with -p:AmoyFeelsVersion=...). -->
-    <AmoyFeelsVersion Condition="'$(AmoyFeelsVersion)' == ''">0.1.0-ci.25</AmoyFeelsVersion>
+    <AmoyFeelsVersion Condition="'$(AmoyFeelsVersion)' == ''">0.1.0-ci.26</AmoyFeelsVersion>
   </PropertyGroup>
 
   <ItemGroup>
