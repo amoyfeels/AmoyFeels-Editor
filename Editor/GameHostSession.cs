@@ -132,6 +132,7 @@ internal sealed class GameHostSession : IDisposable
             return;
         _resumePlayAfterReload = preservePlayState && Mode is SessionMode.Playing or SessionMode.Paused;
         _log("info", "Hot Reload triggered - rebuilding project...");
+        CrashReporter.Current?.Breadcrumb("hot-reload");
         StartAsyncBuild();
     }
 
@@ -149,6 +150,7 @@ internal sealed class GameHostSession : IDisposable
         _game.IsGameplayPaused = false;
         Mode = SessionMode.Playing;
         _log("info", $"Play: Entered Play Mode ({_game.Title})");
+        CrashReporter.Current?.Breadcrumb("play");
     }
 
     public void TogglePause()
@@ -189,6 +191,7 @@ internal sealed class GameHostSession : IDisposable
         if (_game is null && Mode != SessionMode.Error)
             return;
         _log("info", "Stop: Stopping Play Mode - resetting clean Edit Preview...");
+        CrashReporter.Current?.Breadcrumb("stop");
         if (_outputDir is not null && _csprojPath is not null)
         {
             var dll = ResolveGameDll(_csprojPath, _outputDir);
@@ -477,6 +480,7 @@ internal sealed class GameHostSession : IDisposable
     {
         var inner = ex is TargetInvocationException tie && tie.InnerException is not null ? tie.InnerException : ex;
         Mode = SessionMode.Error;
+        CrashReporter.Current?.Breadcrumb($"crash:{stage}");
         LastError = $"[{stage}] {inner.GetType().Name}: {inner.Message}";
         _log("error", LastError);
         if (!string.IsNullOrWhiteSpace(inner.StackTrace))

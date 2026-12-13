@@ -158,7 +158,34 @@ internal sealed class EditorApp : IDisposable
         }
     }
 
+    private readonly Dictionary<string, DateTime> _faultGate = new();
+
+    /// <summary>Editor-side faults survive the frame: throttled Console log + breadcrumb —
+    /// the editor must not die with a bad frame.</summary>
+    private void EditorFault(string stage, Exception ex)
+    {
+        var key = $"{stage}|{ex.GetType().Name}|{ex.Message}";
+        var now = DateTime.UtcNow;
+        if (_faultGate.TryGetValue(key, out var last) && (now - last).TotalSeconds < 5)
+            return;
+        _faultGate[key] = now;
+        AddLog("error", $"[editor/{stage}] {ex.GetType().Name}: {ex.Message}");
+        CrashReporter.Current?.Breadcrumb($"editor-fault:{stage}");
+    }
+
     public void UpdateBeforeFrame(float realDelta)
+    {
+        try
+        {
+            UpdateBeforeFrameCore(realDelta);
+        }
+        catch (Exception ex)
+        {
+            EditorFault("update", ex);
+        }
+    }
+
+    private void UpdateBeforeFrameCore(float realDelta)
     {
         TickLayoutPersistence(realDelta);
         TickFilePreview();
@@ -430,6 +457,9 @@ internal sealed class EditorApp : IDisposable
 
     /// <summary>The aspect picker: a button opening a cascading menu — Ratio and Custom
     /// carry right-chevron submenus (ratio templates / resolution presets + add-remove).</summary>
+    private static uint PackColor(BFloat4 c) =>
+        ((uint)(c.W * 255) << 24) | ((uint)(c.Z * 255) << 16) | ((uint)(c.Y * 255) << 8) | (uint)(c.X * 255);
+
     private void DrawAspectPicker()
     {
         var mode = _settings.GameViewAspect;
@@ -666,7 +696,10 @@ internal sealed class EditorApp : IDisposable
             // 2. Draw rect: the target's aspect fitted into the pane — black bars, never stretch.
             //    For exact modes this is a DOWNSCALED VIEW of the real framebuffer (2560 -> 807
             //    means you are zoomed out; the rendered pixels ARE 2560 wide).
+            var exact = _settings.GameViewAspect is GameViewAspectMode.GameBase or GameViewAspectMode.Custom;
             var texFit = MathF.Min(availW / (float)tw, availH / (float)th);
+            if (exact)
+                texFit = MathF.Min(texFit, 1f);   // true pixels: never upscale — bars when the pane is bigger
             var drawW = Math.Max(64, (int)MathF.Round(tw * texFit));
             var drawH = Math.Max(64, (int)MathF.Round(th * texFit));
 
@@ -689,6 +722,13 @@ internal sealed class EditorApp : IDisposable
 
                 ImGui.SetCursorScreenPos(new BFloat2(imgX, imgY));
                 _overlay.Image(_viewportTexId, new float2(imgW, imgH));
+
+                if (_settings.GameViewAspect != GameViewAspectMode.Free)
+                {
+                    var tag = $"{tw} x {th} · {texFit * 100f:F0}%";
+                    drawList.AddText(new BFloat2(paneTopLeft.X + 6f, paneTopLeft.Y + 4f),
+                        PackColor(EditorTheme.Dim), tag);
+                }
 
                 var mouseScreen = ImGui.GetMousePos();
                 var inside = mouseScreen.X >= imgX && mouseScreen.X < imgX + imgW &&

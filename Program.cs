@@ -6,6 +6,9 @@ using Brutal.ImGuiApi;
 // Ensure KosmicKrisp Vulkan loader is preloaded on macOS Apple Silicon before GLFW/Vulkan init.
 VulkanBootstrap.EnsureLoaded();
 
+// editor-side diagnostics: panics + breadcrumbs land in ./crash-reports (same law as games)
+CrashReporter.AutoAttach("AmoyFeels Editor");
+
 using var window = new AppWindow("AmoyFeels Editor", new int2(1480, 900), resizable: true, appName: "AmoyFeels Editor");
 using var renderer = new Renderer(window);
 using var overlay = new DebugOverlay(renderer, window, enableDocking: true);
