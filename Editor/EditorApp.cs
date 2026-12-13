@@ -523,6 +523,9 @@ internal sealed class EditorApp : IDisposable
                 var parts = preset.Split('x');
                 if (parts.Length == 2 && int.TryParse(parts[0], out var pw) && int.TryParse(parts[1], out var ph))
                 {
+                    // picking a preset from any mode switches to Custom — otherwise the
+                    // numbers are saved while Free keeps following the pane
+                    _settings.GameViewAspect = GameViewAspectMode.Custom;
                     _settings.CustomWidth = Math.Clamp(pw, 16, 4096);
                     _settings.CustomHeight = Math.Clamp(ph, 16, 4096);
                     _settings.Save();
