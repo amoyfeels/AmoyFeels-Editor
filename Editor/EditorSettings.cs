@@ -47,6 +47,11 @@ internal sealed class EditorSettings
     public int AspectRatioH { get; set; } = 9;
     public int CustomWidth { get; set; } = 1280;
     public int CustomHeight { get; set; } = 720;
+    public List<string> CustomResolutions { get; set; } =
+    [
+        "640x360", "1280x720", "1920x1080", "2560x1440", "3840x2160",
+        "720x1280", "1080x1920", "1170x2532",
+    ];
     public bool AutoLoadLastProject { get; set; } = true;
     public string DefaultIde { get; set; } = "vscode";
     public string DefaultProjectsDir { get; set; } = Path.Combine(
@@ -71,8 +76,8 @@ internal sealed class EditorSettings
                     loaded.HotReloadDebounceMs = Math.Clamp(loaded.HotReloadDebounceMs, 100, 2000);
                     loaded.AspectRatioW = Math.Clamp(loaded.AspectRatioW, 1, 64);
                     loaded.AspectRatioH = Math.Clamp(loaded.AspectRatioH, 1, 64);
-                    loaded.CustomWidth = Math.Clamp(loaded.CustomWidth, 16, 8192);
-                    loaded.CustomHeight = Math.Clamp(loaded.CustomHeight, 16, 8192);
+                    loaded.CustomWidth = Math.Clamp(loaded.CustomWidth, 16, 4096);
+                    loaded.CustomHeight = Math.Clamp(loaded.CustomHeight, 16, 4096);
                     return loaded;
                 }
             }
@@ -108,6 +113,10 @@ internal sealed class EditorSettings
         AspectRatioH = 9;
         CustomWidth = 1280;
         CustomHeight = 720;
+        CustomResolutions = [
+            "640x360", "1280x720", "1920x1080", "2560x1440", "3840x2160",
+            "720x1280", "1080x1920", "1170x2532",
+        ];
         AutoLoadLastProject = true;
         DefaultIde = "vscode";
         DefaultProjectsDir = Path.Combine(

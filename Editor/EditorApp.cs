@@ -86,6 +86,7 @@ internal sealed class EditorApp : IDisposable
     private readonly object _logGate = new();
     private readonly List<ConsoleLine> _logs = [];
     private bool _logAutoScroll = true;
+    private bool _gvOptionsOpen;
     private bool _logInfo = true;
     private bool _logWarn = true;
     private bool _logError = true;
@@ -428,6 +429,29 @@ internal sealed class EditorApp : IDisposable
         _ => "Free",
     };
 
+    /// <summary>Hand-drawn triangle toggle (no font glyph dependency for the chevron).</summary>
+    private void DrawOptionsChevron()
+    {
+        var size = new BFloat2(20f, ImGui.GetTextLineHeight());
+        if (ImGui.InvisibleButton("##gvOptions", size))
+            _gvOptionsOpen = !_gvOptionsOpen;
+        var dl = ImGui.GetWindowDrawList();
+        var min = ImGui.GetItemRectMin();
+        var cx = min.X + size.X * 0.5f;
+        var cy = min.Y + size.Y * 0.5f;
+        var col = PackColor(ImGui.IsItemHovered() ? EditorTheme.Accent : EditorTheme.Dim);
+        var r = 4.5f;
+        if (_gvOptionsOpen)
+            dl.AddTriangleFilled(new BFloat2(cx - r, cy - 2f), new BFloat2(cx + r, cy - 2f), new BFloat2(cx, cy + 3f), col);
+        else
+            dl.AddTriangleFilled(new BFloat2(cx - 2f, cy - r), new BFloat2(cx + 3f, cy), new BFloat2(cx - 2f, cy + r), col);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Game View options");
+    }
+
+    private static uint PackColor(BFloat4 c) =>
+        ((uint)(c.W * 255) << 24) | ((uint)(c.Z * 255) << 16) | ((uint)(c.Y * 255) << 8) | (uint)(c.X * 255);
+
     private void DrawAspectToolbar()
     {
         ImGui.SameLine(0, 14);
@@ -474,7 +498,7 @@ internal sealed class EditorApp : IDisposable
             var w = _settings.CustomWidth;
             if (ImGui.InputInt("##aspectW", ref w) && w != _settings.CustomWidth)
             {
-                _settings.CustomWidth = Math.Clamp(w, 16, 8192);
+                _settings.CustomWidth = Math.Clamp(w, 16, 4096);
                 _settings.Save();
             }
             ImGui.SameLine(0, 6);
@@ -484,8 +508,39 @@ internal sealed class EditorApp : IDisposable
             var h = _settings.CustomHeight;
             if (ImGui.InputInt("##aspectH", ref h) && h != _settings.CustomHeight)
             {
-                _settings.CustomHeight = Math.Clamp(h, 16, 8192);
+                _settings.CustomHeight = Math.Clamp(h, 16, 4096);
                 _settings.Save();
+            }
+            ImGui.SameLine(0, 10);
+            if (ImGui.BeginCombo("##customPresets", "presets"))
+            {
+                var current = $"{_settings.CustomWidth}x{_settings.CustomHeight}";
+                if (ImGui.Selectable($"+ add current ({_settings.CustomWidth} x {_settings.CustomHeight})")
+                    && !_settings.CustomResolutions.Contains(current))
+                {
+                    _settings.CustomResolutions.Add(current);
+                    _settings.Save();
+                }
+                ImGui.Separator();
+                foreach (var preset in _settings.CustomResolutions)
+                {
+                    if (!ImGui.Selectable(preset.Replace("x", " x ")))
+                        continue;
+                    var parts = preset.Split('x');
+                    if (parts.Length == 2 && int.TryParse(parts[0], out var pw) && int.TryParse(parts[1], out var ph))
+                    {
+                        _settings.CustomWidth = Math.Clamp(pw, 16, 4096);
+                        _settings.CustomHeight = Math.Clamp(ph, 16, 4096);
+                        _settings.Save();
+                    }
+                }
+                ImGui.Separator();
+                if (_settings.CustomResolutions.Contains(current) && ImGui.Selectable($"- remove current ({_settings.CustomWidth} x {_settings.CustomHeight})"))
+                {
+                    _settings.CustomResolutions.Remove(current);
+                    _settings.Save();
+                }
+                ImGui.EndCombo();
             }
         }
     }
@@ -543,38 +598,20 @@ internal sealed class EditorApp : IDisposable
             return;
         }
 
-        var modeText = _session.Mode switch
+        // compact: one chevron row — transport + status live in the menu bar,
+        // the options live behind the triangle
+        DrawOptionsChevron();
+        if (_gvOptionsOpen)
         {
-            SessionMode.EditPreview => "EDIT PREVIEW (First Frame | Audio Muted)",
-            SessionMode.Playing => "PLAYING LIVE (Click viewport for input | Esc to Stop)",
-            SessionMode.Paused => "PAUSED (Use Step or Resume)",
-            SessionMode.Building => "BUILDING PROJECT...",
-            SessionMode.Error => "CRASH / BUILD ERROR",
-            _ => "NO PROJECT LOADED",
-        };
-        var modeCol = _session.Mode switch
-        {
-            SessionMode.Playing => EditorTheme.Ok,
-            SessionMode.EditPreview => EditorTheme.Accent,
-            SessionMode.Paused or SessionMode.Building => EditorTheme.Warn,
-            SessionMode.Error => EditorTheme.Bad,
-            _ => EditorTheme.Dim,
-        };
-        ImGui.TextColored(modeCol, $"{modeText}");
-
-        ImGui.SameLine(0, 14);
-        var nearest = _viewportNearest;
-        if (ImGui.Checkbox("Pixel-Perfect", ref nearest))
-        {
-            _viewportNearest = nearest;
-            ReRegisterViewportTexture();
-        }
-        DrawAspectToolbar();
-
-        ImGui.SameLine(0, 10);
-        if (_viewportTarget is not null)
-        {
-            ImGui.TextColored(EditorTheme.Dim, $"{_viewportTarget.Width}x{_viewportTarget.Height} | {_smoothedFps:F0} FPS");
+            ImGui.SameLine(0, 8);
+            var nearest = _viewportNearest;
+            if (ImGui.Checkbox("Pixel-Perfect", ref nearest))
+            {
+                _viewportNearest = nearest;
+                ReRegisterViewportTexture();
+            }
+            ImGui.SameLine(0, 12);
+            DrawAspectToolbar();
         }
 
         ImGui.Separator();
@@ -602,59 +639,62 @@ internal sealed class EditorApp : IDisposable
         }
         else
         {
-            // 1. Resolve the aspect the viewport must honor (W,H in arbitrary units).
-            int aw;
-            int ah;
+            // 1. Resolve the RENDER TARGET size per mode. GameBase and Custom are EXACT
+            //    pixel resolutions ("set pixel w and y" means those pixels render); the
+            //    finished frame is then scaled to fit the pane. Ratio fixes only the
+            //    aspect (pixels fit the pane); Free follows the pane.
+            int tw;
+            int th;
             var game = _session.ActiveGame;
             switch (_settings.GameViewAspect)
             {
                 case GameViewAspectMode.GameBase:
-                    aw = game is not null ? Math.Max(1, game.DefaultWidth) : 1280;
-                    ah = game is not null ? Math.Max(1, game.DefaultHeight) : 720;
-                    break;
-                case GameViewAspectMode.Ratio:
-                    aw = Math.Max(1, _settings.AspectRatioW);
-                    ah = Math.Max(1, _settings.AspectRatioH);
+                    tw = game is not null ? Math.Max(16, game.DefaultWidth) : 1280;
+                    th = game is not null ? Math.Max(16, game.DefaultHeight) : 720;
                     break;
                 case GameViewAspectMode.Custom:
-                    aw = Math.Max(16, _settings.CustomWidth);
-                    ah = Math.Max(16, _settings.CustomHeight);
+                    tw = Math.Clamp(_settings.CustomWidth, 16, 4096);
+                    th = Math.Clamp(_settings.CustomHeight, 16, 4096);
                     break;
-                default: // Free — the pane itself defines the aspect (legacy behavior)
-                    aw = availW;
-                    ah = availH;
+                case GameViewAspectMode.Ratio:
+                {
+                    var aw = Math.Max(1, _settings.AspectRatioW);
+                    var ah = Math.Max(1, _settings.AspectRatioH);
+                    var rfit = Math.Min(availW / (float)aw, availH / (float)ah);
+                    tw = Math.Clamp((int)MathF.Round(aw * rfit), 160, 2560);
+                    th = Math.Clamp((int)MathF.Round(ah * rfit), 120, 1440);
+                    break;
+                }
+                default: // Free
+                    tw = availW;
+                    th = availH;
                     break;
             }
+            var hysteresis = _settings.GameViewAspect is GameViewAspectMode.Ratio or GameViewAspectMode.Free ? 2 : 0;
+            if (Math.Abs(tw - _desiredViewportSize.X) > hysteresis || Math.Abs(th - _desiredViewportSize.Y) > hysteresis)
+                _desiredViewportSize = new int2(tw, th);
 
-            // 2. Fit the aspect inside the pane (letterbox; Custom never upscales past 1:1).
-            var fit = Math.Min(availW / (float)aw, availH / (float)ah);
-            if (_settings.GameViewAspect == GameViewAspectMode.Custom)
-                fit = Math.Min(fit, 1f);
-            var drawW = Math.Max(64, (int)MathF.Round(aw * fit));
-            var drawH = Math.Max(64, (int)MathF.Round(ah * fit));
-
-            // 3. The game renders into a target of the drawn size (clamped to sane bounds).
-            var targetW = Math.Clamp(drawW, 160, 2560);
-            var targetH = Math.Clamp(drawH, 120, 1440);
-            if (Math.Abs(targetW - _desiredViewportSize.X) >= 2 || Math.Abs(targetH - _desiredViewportSize.Y) >= 2)
-                _desiredViewportSize = new int2(targetW, targetH);
+            // 2. Draw rect: the target's aspect fitted into the pane — black bars, never stretch.
+            //    For exact modes this is a DOWNSCALED VIEW of the real framebuffer (2560 -> 807
+            //    means you are zoomed out; the rendered pixels ARE 2560 wide).
+            var texFit = MathF.Min(availW / (float)tw, availH / (float)th);
+            var drawW = Math.Max(64, (int)MathF.Round(tw * texFit));
+            var drawH = Math.Max(64, (int)MathF.Round(th * texFit));
 
             var paneTopLeft = ImGui.GetCursorScreenPos();
             var drawList = ImGui.GetWindowDrawList();
             drawList.AddRectFilled(
                 paneTopLeft,
                 new BFloat2(paneTopLeft.X + availW, paneTopLeft.Y + availH),
-                0xFF2B1B13u);   // #131B2B — letterbox matches the chrome, not pure black
+                0xFF2B1B13u);
 
             if (_viewportTexId != 0 && _viewportTarget is not null)
             {
-                // 4. Draw at the TARGET's true aspect (a one-frame-lagged target letterboxes
-                //    instead of stretching), centred inside the fitted rect.
-                var tw = _viewportTarget.Width;
-                var th = _viewportTarget.Height;
-                var texFit = Math.Min(drawW / (float)tw, drawH / (float)th);
-                var imgW = Math.Max(1, (int)MathF.Round(tw * texFit));
-                var imgH = Math.Max(1, (int)MathF.Round(th * texFit));
+                var rw = (float)_viewportTarget.Width;
+                var rh = (float)_viewportTarget.Height;
+                var s = MathF.Min(drawW / rw, drawH / rh);
+                var imgW = Math.Max(1, (int)MathF.Round(rw * s));
+                var imgH = Math.Max(1, (int)MathF.Round(rh * s));
                 var imgX = paneTopLeft.X + (availW - imgW) / 2f;
                 var imgY = paneTopLeft.Y + (availH - imgH) / 2f;
 
@@ -666,8 +706,9 @@ internal sealed class EditorApp : IDisposable
                              mouseScreen.Y >= imgY && mouseScreen.Y < imgY + imgH;
                 if (inside)
                 {
-                    var relX = (mouseScreen.X - imgX) * (tw / (float)imgW);
-                    var relY = (mouseScreen.Y - imgY) * (th / (float)imgH);
+                    // screen -> TARGET pixels: exact at any zoom, including downscaled views
+                    var relX = (mouseScreen.X - imgX) * (rw / imgW);
+                    var relY = (mouseScreen.Y - imgY) * (rh / imgH);
                     _remappedMouse = new float2(relX, relY);
                 }
                 else
